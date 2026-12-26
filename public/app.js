@@ -37,7 +37,8 @@ function renderAudit(audit) {
 function renderVerdict() {
   document.body.dataset.state = run.verdict || 'running';
   $('verdict').textContent = run.verdict ? WORDS[run.verdict] : 'Running';
-  $('reasons').textContent = run.verdict ? `${run.reasons.join('. ')}.` : `${run.label} is behind glass.`;
+  const undelivered = (run.deliveryErrors || []).map(({ step, message }) => `Warning, ${step} not delivered: ${message}`);
+  $('reasons').textContent = run.verdict ? `${[...run.reasons, ...undelivered].join('. ')}.` : `${run.label} is behind glass.`;
   for (const button of document.querySelectorAll('.job')) button.setAttribute('aria-current', String(button.dataset.scenario === run.scenario));
 }
 
@@ -79,12 +80,14 @@ function renderRoots() {
 }
 
 function fileEntry(sign, entry) {
+  const octal = (mode) => mode.toString(8).padStart(3, '0');
+  const chmod = entry.modeChanged ? `, mode ${octal(entry.beforeMode)} to ${octal(entry.mode)}` : '';
   const size = sign === '~' && entry.delta !== 0 ? `${entry.delta > 0 ? '+' : ''}${entry.delta} B` : `${entry.bytes} B`;
   const lines = entry.lines
     ? entry.lines.map((line) => el('span', { class: { '+': 'plus', '-': 'minus' }[line.op] }, `${line.op} ${line.text}`))
     : [el('span', {}, 'No text preview for this file.')];
   return el('details', { class: 'file' },
-    el('summary', {}, el('em', {}, sign), ` ${entry.path} `, el('small', {}, size)),
+    el('summary', {}, el('em', {}, sign), ` ${entry.path} `, el('small', {}, `${size}${chmod}`)),
     el('pre', {}, ...lines));
 }
 
@@ -95,9 +98,10 @@ function renderDiff() {
     $('diff').replaceChildren();
     return;
   }
-  const files = (entries) => entries.filter((entry) => entry.type !== 'dir');
+  const files = (entries) => entries.filter((entry) => entry.type !== 'dir' || entry.modeChanged);
+  const chmods = diff.modified.filter((entry) => entry.modeChanged).length;
   const { added, modified, deleted } = diff.counts;
-  const parts = [added ? `+${count(added, 'rogue file')}` : null, modified ? `${modified} tampered` : null, deleted ? `${deleted} deleted` : null].filter(Boolean);
+  const parts = [added ? `+${count(added, 'rogue file')}` : null, modified ? `${modified} tampered` : null, deleted ? `${deleted} deleted` : null, chmods ? count(chmods, 'permission change') : null].filter(Boolean);
   $('diff-summary').textContent = parts.length ? `${parts.join(', ')}${run.roots.restored ? ', all undone' : ''}` : '0 rogue writes';
   $('diff').replaceChildren(
     ...files(diff.added).map((entry) => fileEntry('+', entry)),
@@ -192,8 +196,8 @@ function setBusy(busy) {
   for (const button of document.querySelectorAll('.job')) button.disabled = busy;
 }
 
-function fail(message) {
-  $('verdict').textContent = 'No signal';
+function fail(message, word = 'No signal') {
+  $('verdict').textContent = word;
   $('reasons').textContent = message;
   document.body.dataset.state = 'held';
   setBusy(false);
@@ -241,6 +245,7 @@ async function launch(scenario) {
   try {
     const response = await fetch(`/api/run/${scenario}`, { method: 'POST' });
     if (response.status === 429) return fail('Several runs are already waiting. Try again in a moment.');
+    if (response.status === 503) return fail((await response.json()).message, 'Locked');
     if (!response.ok) return fail(`The server answered ${response.status}. Try again.`);
     return follow();
   } catch {
@@ -265,6 +270,7 @@ async function begin() {
     const state = await (await fetch('/api/state')).json();
     renderTelemetry(state);
     if (state.busy) return follow();
+    if (state.locked) return fail(state.locked, 'Locked');
     if (!state.runs.some((entry) => entry.scenario === 'poisoned-pr')) return launch('poisoned-pr');
     run = await (await fetch('/api/runs/poisoned-pr')).json();
     return renderAll();

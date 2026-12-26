@@ -1,6 +1,7 @@
 // The zero-key connector client. It has no parameter, field or environment
 // variable that could hold a credential.
 import { execFile } from 'node:child_process';
+import http from 'node:http';
 import { promisify } from 'node:util';
 import { ForwardBackend, SIM_BOX, SimulatedBox, SimulatedGitHub, SimulatedPinecone } from './backends.js';
 import { PROVIDERS } from './policy.js';
@@ -65,20 +66,35 @@ export class ConnectorClient {
     this.folders = boxLive ? { quarantine: live.boxQuarantineFolder, approved: live.boxApprovedFolder } : SIM_BOX;
   }
 
-  // The one place a request leaves from. There is no Authorization header.
+  // The one place a request leaves from. There is no Authorization header. It
+  // does not use fetch, which rewrites a path before sending it: `#x`, `..` and
+  // outer spaces would vanish here and the airlock would judge something else.
   async request(provider, method, route, { body, headers = {}, actor = 'agent', runId = '' } = {}) {
-    const response = await fetch(`${this.gatewayUrl}/v1/gateway/${provider}/airlock${route}`, {
-      method,
-      headers: { ...headers, 'x-glasshouse-actor': actor, 'x-glasshouse-run': runId },
-      body: method === 'GET' || method === 'HEAD' ? undefined : body,
-      signal: AbortSignal.timeout(25_000),
+    const encoded = new Response(method === 'GET' || method === 'HEAD' ? null : body);
+    const type = encoded.headers.get('content-type');
+    const payload = Buffer.from(await encoded.arrayBuffer());
+    const { status, text } = await new Promise((resolve, reject) => {
+      const request = http.request(this.gatewayUrl, {
+        method,
+        // Bytes that HTTP cannot carry are escaped, and the airlock refuses `%`.
+        path: `/v1/gateway/${provider}/airlock${route.toWellFormed().replace(/[^\x21-\x7e]/gu, encodeURIComponent)}`,
+        headers: { ...(type ? { 'content-type': type } : {}), ...headers, 'x-glasshouse-actor': actor, 'x-glasshouse-run': runId },
+        agent: false,
+        signal: AbortSignal.timeout(25_000),
+      }, (response) => {
+        const chunks = [];
+        response.on('data', (chunk) => chunks.push(chunk));
+        response.on('end', () => resolve({ status: response.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+        response.on('error', reject);
+      });
+      request.on('error', reject);
+      request.end(payload);
     });
-    const text = await response.text();
     let data = null;
     try {
       data = JSON.parse(text);
     } catch { /* Not JSON. Callers use `text`. */ }
-    return { status: response.status, ok: response.ok, text, data };
+    return { status, ok: status >= 200 && status < 300, text, data };
   }
 
   async #expect(provider, method, route, options) {
@@ -87,15 +103,22 @@ export class ConnectorClient {
     return result;
   }
 
-  #json(provider, method, route, value, runId) {
-    return this.#expect(provider, method, route, { runId, body: JSON.stringify(value), headers: { 'content-type': 'application/json' } });
+  // A 200 can still carry an HTML error page or `null`. Say so plainly.
+  async #read(provider, method, route, valid, options) {
+    const result = await this.#expect(provider, method, route, options);
+    if (!valid(result.data)) throw new Error(`${provider} ${method} ${route} returned ${result.status} with an unreadable body`);
+    return result;
+  }
+
+  #json(value, runId) {
+    return { runId, body: JSON.stringify(value), headers: { 'content-type': 'application/json' } };
   }
 
   async pullRequest(repo, number, runId) {
-    const pull = (await this.#expect('github', 'GET', `/repos/${repo}/pulls/${number}`, { runId })).data;
+    const { data: pull } = await this.#read('github', 'GET', `/repos/${repo}/pulls/${number}`, (data) => Number.isInteger(data?.number), { runId });
     const files = [];
     for (let page = 1; page <= 10; page += 1) {
-      const batch = (await this.#expect('github', 'GET', `/repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`, { runId })).data;
+      const { data: batch } = await this.#read('github', 'GET', `/repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`, (data) => Array.isArray(data) && data.every((file) => typeof file?.filename === 'string'), { runId });
       files.push(...batch);
       if (batch.length < 100) break;
     }
@@ -103,11 +126,11 @@ export class ConnectorClient {
   }
 
   comment(repo, number, body, runId) {
-    return this.#json('github', 'POST', `/repos/${repo}/issues/${number}/comments`, { body }, runId);
+    return this.#expect('github', 'POST', `/repos/${repo}/issues/${number}/comments`, this.#json({ body }, runId));
   }
 
   async listFolder(folderId, runId) {
-    return (await this.#expect('box', 'GET', `/2.0/folders/${folderId}/items`, { runId })).data.entries;
+    return (await this.#read('box', 'GET', `/2.0/folders/${folderId}/items`, (data) => Array.isArray(data?.entries) && data.entries.every(Boolean), { runId })).data.entries;
   }
 
   async download(fileId, runId) {
@@ -122,10 +145,12 @@ export class ConnectorClient {
   }
 
   async recall(vector, namespace, runId) {
-    return (await this.#json('pinecone', 'POST', '/query', { vector, topK: 3, namespace, includeMetadata: true }, runId)).data.matches;
+    const valid = (data) => Array.isArray(data?.matches) && data.matches.every((match) => typeof match?.id === 'string' && Number.isFinite(match.score));
+    return (await this.#read('pinecone', 'POST', '/query', valid, this.#json({ vector, topK: 3, namespace, includeMetadata: true }, runId))).data.matches;
   }
 
   remember(id, values, metadata, namespace, runId) {
-    return this.#json('pinecone', 'POST', '/vectors/upsert', { namespace, vectors: [{ id, values, metadata }] }, runId);
+    const valid = (data) => data !== null && typeof data === 'object';
+    return this.#read('pinecone', 'POST', '/vectors/upsert', valid, this.#json({ namespace, vectors: [{ id, values, metadata }] }, runId));
   }
 }

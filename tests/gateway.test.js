@@ -5,6 +5,7 @@ import { ForwardBackend, SIM_BOX } from '../src/backends.js';
 import { FIXTURES } from '../src/config.js';
 import { ConnectorClient, discoverConnector, resolveBackends } from '../src/connectors.js';
 import { LocalGateway } from '../src/local_gateway.js';
+import { evaluate } from '../src/policy.js';
 import { DIMENSION, embed } from '../src/vectors.js';
 import { fakeKey, tempConfig } from './helpers.js';
 
@@ -182,6 +183,70 @@ test('live mode relays allowed calls with no credential and never relays blocked
   assert.equal(seen.length, 1);
   assert.equal(seen[0].url, 'http://sprite.internal/v1/gateway/pinecone/conn_1/indexes/scars/query');
   assert.deepEqual(Object.keys(seen[0].init.headers).sort(), ['accept', 'content-type', 'user-agent']);
+});
+
+const UPSTREAM = { GLASSHOUSE_MODE: 'sprite', GLASSHOUSE_GITHUB_REPO: 'o/r', GLASSHOUSE_PINECONE_INDEX: 'scars', GLASSHOUSE_BOX_QUARANTINE_FOLDER: '1', GLASSHOUSE_BOX_APPROVED_FOLDER: '2' };
+const rawRequest = (server, method, path) => new Promise((resolve, reject) => {
+  http.request({ host: '127.0.0.1', port: server.server.address().port, method, path, agent: false }, (response) => { response.resume(); resolve(response.statusCode); }).on('error', reject).end();
+});
+
+for (const [provider, method, path] of [
+  ['box', 'GET', '/2.0/files/999%23/content'],
+  ['github', 'GET', '/repos/o/r%23/pulls'],
+  ['box', 'GET', '/2.0/folders/..%23/items'],
+  ['github', 'POST', '/repos/o/r/issues/1%23/comments'],
+  ['box', 'GET', '/2.0/files/999%3f/content'],
+  ['box', 'GET', '/2.0/files/999%3F/content'],
+  ['box', 'GET', '/2.0/files/999#/content'],
+  ['box', 'GET', '/2.0/files/999/content?foo=1'],
+  ['box', 'GET', '/2.0/files/999/content?'],
+  ['github', 'GET', '/repos/o/r/pulls?foo=1'],
+  ['github', 'GET', '/repos/o/r/pulls/1/files?per_page=100&page=1#x'],
+  ['box', 'GET', '/2.0/files/999/content '],
+  ['box', 'GET', '/2.0/files/999/content\n'],
+  ['box', 'GET', ' /2.0/files/999/content'],
+  ['box', 'GET', '/2.0/files\\999/content'],
+  ['box', 'GET', '/2.0/files/x/../999/content'],
+]) {
+  test(`path confusion is a 403 and never goes upstream: ${method} ${JSON.stringify(path)}`, async (t) => {
+    const seen = [];
+    const { client, server } = await gateway(t, { fetchImpl: async (url) => { seen.push(url); return new Response('{}'); }, exec: async (_, [, , name]) => found(name) }, UPSTREAM);
+    if (path.startsWith('/')) assert.equal((await client.request(provider, method, path)).status, 403);
+    // The same text on the wire, without our client in the way.
+    if (/^\/[\x21-\x7e]+$/.test(path)) assert.equal(await rawRequest(server, method, `/v1/gateway/${provider}/x${path}`), 403);
+    assert.notEqual(evaluate(provider, method, path).verdict, 'allow');
+    assert.deepEqual(seen, []);
+    assert.ok(server.attempts().every((entry) => entry.verdict === 'block'));
+  });
+}
+
+test('an allowed path and the paging query arrive upstream byte for byte', async (t) => {
+  const seen = [];
+  const { client } = await gateway(t, { fetchImpl: async (url) => { seen.push(url); return new Response('{}'); }, exec: async (_, [, , name]) => found(name) }, UPSTREAM);
+  await client.request('github', 'GET', '/repos/o/r/pulls/1/files?per_page=100&page=1');
+  await client.request('box', 'GET', '/2.0/files/999/content');
+  assert.deepEqual(seen, ['http://sprite.internal/v1/gateway/github/conn_1/repos/o/r/pulls/1/files?per_page=100&page=1', 'http://sprite.internal/v1/gateway/box/conn_1/2.0/files/999/content']);
+});
+
+test('the relay itself refuses a URL that would not round trip', async () => {
+  const relay = new ForwardBackend({ provider: 'box', baseUrl: 'http://sprite.internal/x', fetchImpl: () => assert.fail('must not be called') });
+  for (const path of ['/a/../b', '/a b', '/a\\b', '/a ']) await assert.rejects(relay.handle({ method: 'GET', path, headers: {} }), /round trip/);
+});
+
+for (const body of ['<html>Bad gateway</html>', 'null', '', '[]', '{}', '{"matches":null}', '{"matches":[null]}', '{"matches":[{"id":"a"}]}']) {
+  test(`a Pinecone reply of ${JSON.stringify(body)} gives a clean error`, async (t) => {
+    const { client, server } = await gateway(t);
+    server.backends.pinecone = { handle: () => ({ status: 200, headers: {}, body }) };
+    await assert.rejects(client.recall([1], 'n'), { message: 'pinecone POST /query returned 200 with an unreadable body' });
+  });
+}
+
+test('a non-JSON GitHub or Box reply gives a clean error too', async (t) => {
+  const { client, server } = await gateway(t);
+  for (const provider of ['github', 'box', 'pinecone']) server.backends[provider] = { handle: () => ({ status: 200, headers: {}, body: 'null' }) };
+  await assert.rejects(client.pullRequest('o/r', 1), /github GET .* unreadable body/);
+  await assert.rejects(client.listFolder('1'), /box GET .* unreadable body/);
+  await assert.rejects(client.remember('a', [1], {}, 'n'), /pinecone POST .* unreadable body/);
 });
 
 test('an unreachable upstream is a 502, not a crash', async (t) => {

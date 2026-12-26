@@ -225,3 +225,8 @@ These points are not settled by the public documentation:
 - The exact text printed by `sprite-env checkpoints create`. The parser accepts
   `ID: v1`, a JSON `id`, or a bare `v1`.
 - That `sprite.internal` stays reachable under a deny-all network policy.
+- How a Box download arrives. Box may answer `/content` with a redirect to a
+  separate download host. The relay follows redirects, so unless the connector
+  gateway resolves it, that second hop is direct traffic and a deny-all policy
+  blocks it. Test a download with step 8 applied. To see the redirect itself, use
+  `curl -i` without `-L`, or `redirect: 'manual'` in `fetch`.

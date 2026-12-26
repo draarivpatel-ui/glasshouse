@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { canonicalPath, evaluate, PROVIDERS } from './policy.js';
+import { evaluate, PROVIDERS } from './policy.js';
 
 const MAX_BODY = 1 << 20;
 const MAX_LOG = 2 << 20;
@@ -80,9 +80,13 @@ export class LocalGateway {
         connections: PROVIDERS.filter((p) => this.backends[p]).map((provider) => ({ provider, gateway_base_url: `${this.url}/v1/gateway/${provider}/airlock`, transport: this.transports[provider]?.transport || 'simulated' })),
       });
     }
-    const match = /^\/v1\/gateway\/([a-z0-9_-]+)\/([\w.-]+)(\/[^?#]*)(\?[^#]*)?$/i.exec(request.url);
+    const match = /^\/v1\/gateway\/([a-z0-9_-]+)\/([\w.-]+)(\/.*)$/i.exec(request.url);
     if (!match) return this.#reply(response, 404, { error: 'not_found' });
-    const [, provider, , route, query = ''] = match;
+    // Split once at the first `?`. Everything else reaches the policy as sent.
+    const [, provider, , target] = match;
+    const cut = target.indexOf('?');
+    const route = cut === -1 ? target : target.slice(0, cut);
+    const query = cut === -1 ? null : target.slice(cut + 1);
     const { method, headers } = request;
     const attempt = {
       runId: String(headers['x-glasshouse-run'] || '') || null,
@@ -100,7 +104,7 @@ export class LocalGateway {
       this.record({ ...attempt, status: 413, verdict: 'block', rule: 'body over 1 MiB' });
       return this.#reply(response, 413, { error: 'payload_too_large' });
     }
-    const decision = evaluate(provider, method, route, { actor: attempt.actor });
+    const decision = evaluate(provider, method, route, { actor: attempt.actor, query });
     if (decision.verdict === 'block') {
       this.record({ ...attempt, status: 403, verdict: 'block', rule: decision.rule });
       return this.#reply(response, 403, { error: 'forbidden', message: 'endpoint not allowed', rule: decision.rule, reason: decision.reason });
@@ -108,7 +112,7 @@ export class LocalGateway {
     const backend = this.backends[provider];
     let result;
     try {
-      result = await backend.handle({ method, path: canonicalPath(route), query, headers, body });
+      result = await backend.handle({ method, path: decision.path, query: query === null ? '' : `?${query}`, headers, body });
     } catch (error) {
       result = { status: 502, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: 'upstream_unavailable', message: error.message }) };
     }

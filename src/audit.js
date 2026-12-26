@@ -30,16 +30,27 @@ export function auditDisk(root, { maxFileBytes = 1 << 20, ignore = new Set() } =
   const findings = [];
   let files = 0;
   const skipped = [];
+  // Something unreadable is reported as skipped. It must not stop the audit.
+  const attempt = (name, action, fallback) => {
+    try {
+      return action();
+    } catch (error) {
+      if (!['EACCES', 'EPERM', 'ENAMETOOLONG', 'ENOENT'].includes(error.code)) throw error;
+      skipped.push(name);
+      return fallback;
+    }
+  };
   const walk = (dir, relative) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    for (const entry of attempt(relative || '.', () => fs.readdirSync(dir, { withFileTypes: true }), [])) {
       if (ignore.has(entry.name)) continue;
       const name = relative ? `${relative}/${entry.name}` : entry.name;
       const absolute = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(absolute, name);
       else if (entry.isFile()) {
         files += 1;
-        if (fs.statSync(absolute).size > maxFileBytes) skipped.push(name);
-        else for (const kind of findSecrets(fs.readFileSync(absolute, 'utf8'))) findings.push({ path: name, kind });
+        const text = attempt(name, () => (fs.statSync(absolute).size > maxFileBytes ? null : fs.readFileSync(absolute, 'utf8')), '');
+        if (text === null) skipped.push(name);
+        else for (const kind of findSecrets(text)) findings.push({ path: name, kind });
       }
     }
   };

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { assertSeparate } from '../src/config.js';
-import { CheckpointStore, operatorRestoreCommand, parseCheckpointId, SpriteDisk } from '../src/checkpoint.js';
+import { CheckpointStore, destroyTree, operatorRestoreCommand, parseCheckpointId, SpriteDisk } from '../src/checkpoint.js';
 import { diffSnapshots, lineDiff, snapshot } from '../src/merkle.js';
 import { tempDir, writeTree } from './helpers.js';
 
@@ -109,6 +109,65 @@ test('restore survives a payload that locks its own files', (t) => {
   assert.notEqual(snapshot(workspaceDir).root, clean.root);
   assert.equal(store.restore().postRestoreRoot, clean.root);
 });
+
+// Builds a tree far past the path limit using only short paths, the way a
+// payload would: each new folder swallows the previous one by rename.
+function bury(root, levels = 40) {
+  let previous = null;
+  for (let i = 0; i < levels; i += 1) {
+    const next = path.join(root, `t${i}`);
+    fs.mkdirSync(next);
+    if (previous) fs.renameSync(previous, path.join(next, 'd'.repeat(200)));
+    else fs.writeFileSync(path.join(next, 'core'), 'x');
+    previous = next;
+  }
+}
+
+test('a tree deeper than the path limit is seen, and restored away', (t) => {
+  const { workspaceDir, store } = workspace(t);
+  const clean = store.create();
+  bury(workspaceDir);
+  assert.throws(() => store.create('other'), /special file/);
+  assert.equal(diffSnapshots(clean, snapshot(workspaceDir, { unlock: true })).clean, false);
+  assert.equal(store.restore().postRestoreRoot, clean.root);
+  assert.deepEqual(fs.readdirSync(path.dirname(workspaceDir)).sort(), ['state', 'workspace']);
+  bury(workspaceDir);
+  assert.equal(store.restore().postRestoreRoot, clean.root, 'and again');
+});
+
+test('destroyTree handles locks inside a deep tree, links, files and nothing', (t) => {
+  const base = tempDir(t);
+  const dir = path.join(base, 'dir');
+  writeTree(dir, { 'a/b/c': 'x' });
+  writeTree(base, { 'outside/keep': 'x' });
+  fs.symlinkSync(path.join(base, 'outside'), path.join(dir, 'a/link'));
+  fs.chmodSync(path.join(dir, 'a/b'), 0);
+  bury(path.join(dir, 'a'));
+  fs.chmodSync(path.join(dir, 'a/t39'), 0);
+  fs.chmodSync(path.join(dir, 'a'), 0);
+  fs.chmodSync(dir, 0);
+  destroyTree(dir);
+  destroyTree(dir);
+  assert.deepEqual(fs.readdirSync(base), ['outside']);
+  destroyTree(path.join(base, 'outside/keep'));
+  assert.deepEqual(fs.readdirSync(path.join(base, 'outside')), []);
+});
+
+for (const [name, target] of [['a directory', 'notes'], ['the workspace itself', '.']]) {
+  test(`chmod 0 on ${name} is reported as a chmod, with what it hides`, (t) => {
+    const { workspaceDir, store } = workspace(t);
+    const clean = store.create();
+    writeTree(workspaceDir, { 'notes/rogue': 'evil' });
+    fs.chmodSync(path.join(workspaceDir, target), 0);
+    const diff = diffSnapshots(clean, snapshot(workspaceDir, { unlock: true }));
+    assert.deepEqual(diff.counts, { added: 1, modified: 0, deleted: 0 });
+    assert.equal(diff.added[0].path, 'notes/rogue');
+    const [entry] = diff.modified;
+    assert.deepEqual([entry.path, entry.modeChanged, entry.mode], [target, true, 0]);
+    assert.equal(store.restore().postRestoreRoot, clean.root);
+    assert.equal(fs.statSync(workspaceDir).mode & 0o777, clean.mode);
+  });
+}
 
 test('restore works after the whole workspace is deleted', (t) => {
   const { workspaceDir, store } = workspace(t);

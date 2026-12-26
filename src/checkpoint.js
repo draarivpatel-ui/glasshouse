@@ -1,6 +1,7 @@
 // Checkpoints. The workspace store below runs in both modes and is what every
 // job is rolled back with. SpriteDisk adds the whole-disk Sprites checkpoint.
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -16,15 +17,34 @@ export function writeAtomic(file, data) {
   fs.renameSync(temp, file);
 }
 
-// Deletes a tree even if its contents were chmodded to resist deletion.
+// Deletes a tree even if its contents were chmodded or nested to resist it.
+// Every directory is unlocked and lifted to the top level first, so no path
+// ever grows past the system limit, however deep the tree was. Names are kept as
+// bytes, because a Linux file name does not have to be valid UTF-8.
 export function destroyTree(dir) {
+  const root = Buffer.from(dir);
+  const join = (parent, name) => Buffer.concat([parent, Buffer.from('/'), name]);
   const unlock = (target) => {
-    const stat = fs.lstatSync(target, { throwIfNoEntry: false });
-    if (!stat?.isDirectory()) return;
+    if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) return false;
     fs.chmodSync(target, 0o700);
-    for (const name of fs.readdirSync(target)) unlock(path.join(target, name));
+    return true;
   };
-  unlock(dir);
+  if (unlock(root)) {
+    const prefix = crypto.randomBytes(12).toString('hex');
+    let lifted = 0;
+    const queue = fs.readdirSync(root, { encoding: 'buffer' }).map((name) => join(root, name)).filter(unlock);
+    while (queue.length) {
+      const parent = queue.pop();
+      for (const name of fs.readdirSync(parent, { encoding: 'buffer' })) {
+        const child = join(parent, name);
+        if (!unlock(child)) continue;
+        const target = join(root, Buffer.from(`${prefix}-${lifted}`));
+        lifted += 1;
+        fs.renameSync(child, target);
+        queue.push(target);
+      }
+    }
+  }
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
@@ -52,6 +72,7 @@ export class CheckpointStore {
   create(id = 'cp_clean') {
     const file = this.#manifestPath(id);
     const tree = snapshot(this.workspaceDir);
+    if (tree.type !== 'dir') throw new Error('Cannot checkpoint a workspace that is not a directory');
     for (const [name, entry] of Object.entries(tree.entries)) {
       if (entry.type === 'other') throw new Error(`Cannot checkpoint special file: ${name}`);
       if (entry.type !== 'file') continue;
@@ -94,6 +115,7 @@ export class CheckpointStore {
       }
     }
     for (const name of directories.reverse()) fs.chmodSync(path.join(staging, name), manifest.entries[name].mode);
+    fs.chmodSync(staging, manifest.mode);
     const staged = snapshot(staging).root;
     if (staged !== manifest.root) {
       destroyTree(staging);
@@ -101,9 +123,9 @@ export class CheckpointStore {
     }
     if (fs.existsSync(this.workspaceDir)) fs.renameSync(this.workspaceDir, discard);
     fs.renameSync(staging, this.workspaceDir);
-    destroyTree(discard);
     const postRestoreRoot = snapshot(this.workspaceDir).root;
     if (postRestoreRoot !== manifest.root) throw new Error('Restore failed verification');
+    destroyTree(discard);
     return { id, cpCleanRoot: manifest.root, postRestoreRoot, verified: true };
   }
 }

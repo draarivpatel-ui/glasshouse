@@ -109,6 +109,15 @@ test('a full queue answers 429', async (t) => {
   assert.ok(statuses.includes(202));
 });
 
+test('a locked agent answers 503 and says why in its state', async (t) => {
+  const { url, agent } = await serve(t);
+  agent.locked = 'The workspace could not be rolled back';
+  const response = await post(url, 'benign-pr');
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: 'locked', message: 'The workspace could not be rolled back' });
+  assert.equal((await (await fetch(`${url}/api/state`)).json()).locked, 'The workspace could not be rolled back');
+});
+
 test('server code has no polling timers', () => {
   for (const file of ['server.js', 'agent.js', 'local_gateway.js', 'connectors.js']) assert.doesNotMatch(fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8'), /setInterval|setTimeout/);
 });
@@ -124,6 +133,13 @@ for (const [name, minimum] of [['text', 4.5], ['muted', 4.5], ['amber', 4.5], ['
     for (const surface of ['ground', 'panel', 'well']) assert.ok(contrast(token(name), token(surface)) >= minimum, `${name} on ${surface} is ${contrast(token(name), token(surface)).toFixed(2)}`);
   });
 }
+
+test('narrow screens wrap verdict reasons and airlock rules instead of hiding them', () => {
+  const mobile = css.slice(css.indexOf('@media (max-width: 640px)'), css.indexOf('@media (prefers-reduced-motion'));
+  assert.doesNotMatch(css, /line-clamp/);
+  assert.doesNotMatch(mobile, /\.call[^{]*\{[^}]*(?:display: none|nowrap|ellipsis)/);
+  assert.match(mobile, /\.verdict-why \{[^}]*max-height: none/);
+});
 
 test('the page has one job button for each scenario', () => {
   assert.deepEqual([...html.matchAll(/data-scenario="([^"]+)"/g)].map((m) => m[1]).sort(), SCENARIOS.map((s) => s.id).sort());

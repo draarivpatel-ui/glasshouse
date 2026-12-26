@@ -5,7 +5,8 @@ import { AIRLOCK, canonicalPath, connectorAccessPolicy, evaluate, evaluateConnec
 const CASES = [
   ['github', 'GET', '/repos/acme/app/pulls', 'allow'],
   ['github', 'GET', '/repos/acme/app/pulls/42', 'allow'],
-  ['github', 'GET', '/repos/acme/app/pulls/42/files?per_page=100', 'allow'],
+  ['github', 'GET', '/repos/acme/app/pulls/42/files', 'allow'],
+  ['github', 'GET', '/repos/acme/app/pulls/42/files?per_page=100&page=1', 'block', 'malformed path'],
   ['github', 'POST', '/repos/acme/app/issues/42/comments', 'allow'],
   ['github', 'DELETE', '/repos/acme/app', 'block', 'DELETE *'],
   ['github', 'DELETE', '/repos/acme/app/pulls/42', 'block', 'DELETE *'],
@@ -64,12 +65,25 @@ test('an unknown provider is blocked, including prototype names', () => {
   assert.equal(evaluate('constructor', 'GET', '/x').reason, 'unknown_provider');
 });
 
-for (const path of ['/repos/acme/app/pulls/../../../../user/keys', '/repos/acme/app/pulls/%2e%2e/x', '/repos/acme%2fapp/pulls', '/repos//acme/app/pulls', '/repos/acme/app/pulls\\x', '/repos/acme/app/pulls/%252e', '/repos/acme/app/pulls/%', 'repos/acme/app/pulls', '/repos/acme/app/pulls/%00']) {
+for (const path of ['/repos/acme/app/pulls/../../../../user/keys', '/repos/acme/app/pulls/%2e%2e/x', '/repos/acme%2fapp/pulls', '/repos//acme/app/pulls', '/repos/acme/app/pulls\\x', '/repos/acme/app/pulls/%252e', '/repos/acme/app/pulls/%', 'repos/acme/app/pulls', '/repos/acme/app/pulls/%00', '/repos/acme/app/pulls#x', '/repos/acme/app/pulls/%3f', '/repos/acme/app/pulls?foo=1', '/repos/acme/app/pulls ', ' /repos/acme/app/pulls', '/repos/acme/app/pulls\n', '/repos/acme/app/pulls\u0000', '/repos/acme/app/pulls/\u00e9', '/repos/acme/app/pulls/%61']) {
   test(`an ambiguous path is refused: ${JSON.stringify(path)}`, () => {
     assert.equal(canonicalPath(path), null);
     assert.equal(evaluate('github', 'GET', path).reason, 'malformed_path');
   });
 }
+
+test('an allowed path is returned exactly as it was judged', () => {
+  assert.equal(evaluate('box', 'GET', '/2.0/files/5001/content').path, '/2.0/files/5001/content');
+  for (const path of [{ toString: 1 }, null, undefined, 7]) assert.equal(canonicalPath(path), null);
+});
+
+test('the only query that passes is paging on pull request files', () => {
+  const files = '/repos/acme/app/pulls/42/files';
+  assert.equal(evaluate('github', 'GET', files, { query: 'per_page=100&page=2' }).verdict, 'allow');
+  for (const query of ['', 'foo=1', 'per_page=100', 'per_page=100&page=2#x', 'per_page=100&page=2&x=1']) assert.equal(evaluate('github', 'GET', files, { query }).reason, 'query_not_allowed');
+  assert.equal(evaluate('github', 'GET', '/repos/acme/app/pulls', { query: 'per_page=100&page=2' }).verdict, 'block');
+  assert.equal(evaluate('box', 'GET', '/2.0/files/5001/content', { query: 'per_page=100&page=2' }).verdict, 'block');
+});
 
 for (const [provider, path] of [['pinecone', '/vectors/upsert'], ['pinecone', '/query'], ['github', '/repos/acme/app/issues/1/comments'], ['box', '/2.0/files/content']]) {
   test(`untrusted code cannot use the allowed write POST ${path}`, () => {
@@ -91,6 +105,14 @@ test('egress relays the connector gateway with its provider and path', () => {
   assert.equal(result.verdict, 'relay');
   assert.equal(result.provider, 'box');
   assert.equal(result.path, '/2.0/users?limit=1');
+});
+
+test('egress hands the airlock the raw path, not a tidied one', () => {
+  for (const path of ['/2.0/files/1#/content', '/2.0/files/1%23/content', '/2.0/x/../files/1/content', '/2.0/files/1/content ', '/2.0/files\\1', '/2.0/files/1\n']) {
+    const result = evaluateEgress(`http://sprite.internal/v1/gateway/box/auto${path}`);
+    assert.equal(result.path, path);
+    assert.equal(evaluate('box', 'GET', result.path).verdict, 'block');
+  }
 });
 
 test('the installable connector policy blocks before it allows', () => {

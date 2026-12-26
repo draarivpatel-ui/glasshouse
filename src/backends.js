@@ -204,7 +204,10 @@ export class ForwardBackend {
   async handle({ method, path: route, query = '', body, headers }) {
     const outbound = { accept: headers.accept || 'application/json', 'user-agent': 'glasshouse' };
     if (headers['content-type']) outbound['content-type'] = headers['content-type'];
-    const response = await this.fetch(`${this.baseUrl}${this.upstreamPath(route)}${query}`, {
+    const target = `${this.baseUrl}${this.upstreamPath(route)}${query}`;
+    // If a URL parser would change one byte, this is not the path that was judged.
+    if (new URL(target).href !== target) throw new Error('Refusing to forward a URL that does not round trip');
+    const response = await this.fetch(target, {
       method,
       headers: outbound,
       body: method === 'GET' || method === 'HEAD' ? undefined : body,

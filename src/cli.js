@@ -48,6 +48,7 @@ async function main() {
     const record = await (args.command === 'run' ? agent.runScenario(args.scenario) : agent.inspect(args.source));
     console.log(`\nVerdict: ${record.verdict}`);
     for (const reason of record.reasons) console.log(`  - ${reason}`);
+    for (const { step, message } of record.deliveryErrors) console.log(`  ! ${step} not delivered: ${message}`);
     return { approved: 0, quarantined: 2, held: 3 }[record.verdict];
   } finally {
     await agent.close();

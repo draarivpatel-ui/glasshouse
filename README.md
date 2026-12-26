@@ -80,7 +80,9 @@ is built from five fixed variables, not filtered from the agent's own.
 cannot say "allow `GET` on pull requests but not `DELETE`". The airlock adds
 that, and also makes untrusted code read-only, so a payload cannot forge a review
 comment or poison the memory through an endpoint the agent may use. Both layers
-check block rules before allow rules. See [src/policy.js](src/policy.js).
+check block rules before allow rules. A path with a `%`, `#`, `?`, backslash,
+space or control character is refused rather than decoded, so the string that was
+judged is the string that is sent. See [src/policy.js](src/policy.js).
 
 **A reader that obeys everything.** Whether a given model would fall for a given
 injection is not something to bet a disk on. A small program follows every
@@ -90,11 +92,14 @@ language model is called at run time.
 **A real rollback.** The workspace is hashed into a SHA-256 Merkle tree that
 includes file modes. Restore builds the clean tree beside the live one, proves
 its root, swaps it in, and hashes it again. If a run dies midway, the next start
-restores before it trusts anything.
+restores before it trusts anything. If a restore fails, the agent locks: it takes
+no jobs and never records that workspace as clean, until a restart restores it.
 
 **A verdict from behaviour.** Rogue writes, blocked calls, network attempts,
-sandbox denials and timeouts quarantine. A failed script, or a hook that is not
-a plain `node <file>`, is held for a person. An error can never approve.
+sandbox denials, malformed messages, broker limits and timeouts quarantine. A
+failed script, or a hook that is not a plain `node <file>`, is held for a person.
+An error can never approve, and a report that cannot be delivered never softens a
+quarantine.
 
 **Fingerprints before execution.** The 256-dimension vector uses only what can be
 read without running anything. Host names and numbers are ignored, since

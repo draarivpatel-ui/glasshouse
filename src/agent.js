@@ -18,11 +18,13 @@ import { embed, traits } from './vectors.js';
 const CHECKPOINT = 'cp_clean';
 const MAX_DIFF_BYTES = 32 << 10;
 const MAX_QUEUE = 6;
+const UNSEEN = { clean: true, added: [], modified: [], deleted: [], counts: { added: 0, modified: 0, deleted: 0 } };
 const readJson = (file, fallback) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback);
 const short = (hash) => hash.slice(0, 12);
 const files = (entries) => entries.filter((entry) => entry.type !== 'dir');
 
 export class BusyError extends Error {}
+export class LockedError extends Error {}
 
 export class Glasshouse {
   static async create(config, options = {}) {
@@ -38,6 +40,7 @@ export class Glasshouse {
     this.disk = config.mode === 'sprite' ? new SpriteDisk(exec ? { exec } : {}) : null;
     this.queue = Promise.resolve();
     this.pending = 0;
+    this.locked = null; // Why the workspace cannot be trusted, or null.
     this.files = {
       runs: path.join(config.stateDir, 'runs.json'),
       flight: path.join(config.stateDir, 'flight.json'),
@@ -48,13 +51,14 @@ export class Glasshouse {
   async #boot({ exec, fetchImpl, fixtures = FIXTURES }) {
     const { config } = this;
     fs.mkdirSync(config.stateDir, { recursive: true });
-    if (!fs.existsSync(config.workspaceDir)) {
+    if (!fs.existsSync(config.workspaceDir) && !fs.existsSync(this.files.inflight)) {
       fs.mkdirSync(path.dirname(config.workspaceDir), { recursive: true });
       fs.cpSync(path.join(fixtures, 'workspace'), config.workspaceDir, { recursive: true });
     }
     this.checkpoints = new CheckpointStore(config);
+    for (const name of fs.readdirSync(config.stateDir)) if (name.startsWith('quarantine-')) this.#discard(path.join(config.stateDir, name));
     this.#heal();
-    this.checkpoint = this.checkpoints.create(CHECKPOINT);
+    this.checkpoint = this.locked ? this.#lastCheckpoint() : this.#takeCheckpoint();
     const { backends, transports, simulated } = await resolveBackends(config, { fixtures, exec, fetchImpl });
     this.transports = transports;
     this.simulated = simulated;
@@ -73,12 +77,61 @@ export class Glasshouse {
   }
 
   // A marker left behind means the last run died mid-detonation, so whatever is
-  // in the workspace now is hostile and must not become the new clean state.
+  // in the workspace now is hostile and must not become the new clean state. If
+  // it cannot be restored, the agent still starts, but it takes no jobs.
   #heal() {
-    if (!fs.existsSync(this.files.inflight)) return false;
-    if (this.checkpoints.has(CHECKPOINT)) this.checkpoints.restore(CHECKPOINT);
+    if (!fs.existsSync(this.files.inflight)) return;
+    try {
+      this.#restoreClean();
+    } catch (error) {
+      this.#lock(error);
+    }
+  }
+
+  #lock(error) {
+    this.locked = `The workspace could not be rolled back, so no job will run. Fix the cause, then restart Glasshouse. ${error.message}`.slice(0, 400);
+    console.error(this.locked);
+  }
+
+  #mark(fields) {
+    writeAtomic(this.files.inflight, JSON.stringify(fields));
+  }
+
+  // The marker says "do not trust the workspace". It goes up before anything can
+  // change, and comes down here only, once the clean root has been measured.
+  #restoreClean() {
+    if (!fs.existsSync(this.files.inflight)) this.#mark({ root: this.checkpoint.root });
+    let marker = null;
+    try {
+      marker = readJson(this.files.inflight, null);
+    } catch { /* A damaged marker still means "restore". */ }
+    const result = this.checkpoints.restore(CHECKPOINT);
+    const expected = marker?.root || result.cpCleanRoot;
+    if (!result.postRestoreRoot || result.postRestoreRoot !== expected) throw new Error('The restored root is not the clean root');
     fs.rmSync(this.files.inflight, { force: true });
-    return true;
+    return result;
+  }
+
+  #takeCheckpoint() {
+    if (fs.existsSync(this.files.inflight)) throw new LockedError('The workspace is not verified, so it cannot become the clean checkpoint');
+    return this.checkpoints.create(CHECKPOINT);
+  }
+
+  #lastCheckpoint() {
+    try {
+      return this.checkpoints.get(CHECKPOINT);
+    } catch {
+      return { id: CHECKPOINT, root: '', files: 0, bytes: 0 };
+    }
+  }
+
+  // Cleaning up a checkout must never cost us the record of the run.
+  #discard(dir) {
+    try {
+      destroyTree(dir);
+    } catch (error) {
+      console.error(`could not delete a used checkout: ${error.message}`);
+    }
   }
 
   #newFlight() {
@@ -121,6 +174,7 @@ export class Glasshouse {
     return {
       mode: this.config.mode,
       busy: this.busy,
+      locked: this.locked,
       checkpoint: { id: CHECKPOINT, root: this.checkpoint.root, files: this.checkpoint.files, bytes: this.checkpoint.bytes, disk: this.disk?.id || null },
       audit: this.audit,
       connectors: this.transports,
@@ -132,10 +186,16 @@ export class Glasshouse {
   }
 
   #enqueue(work) {
+    if (this.locked) throw new LockedError(this.locked);
     if (this.pending >= MAX_QUEUE) throw new BusyError('Too many runs are waiting');
     if (this.pending === 0) this.batch = [];
     this.pending += 1;
-    const result = this.queue.then(work).finally(() => {
+    const guarded = () => {
+      // An earlier job in the queue may have failed to roll back.
+      if (this.locked || fs.existsSync(this.files.inflight)) throw new LockedError(this.locked || 'The workspace is not verified, so no job will run');
+      return work();
+    };
+    const result = this.queue.then(guarded).finally(() => {
       this.pending -= 1;
       if (this.pending === 0) this.#emit('idle', {});
     });
@@ -183,7 +243,7 @@ export class Glasshouse {
     const runId = `run-${crypto.randomBytes(4).toString('hex')}`;
     const record = {
       id: runId, scenario: scenario.id, label: scenario.label, startedAt: new Date().toISOString(),
-      namespace: this.flight.namespace, steps: [], airlock: [], verdict: null, reasons: [],
+      namespace: this.flight.namespace, steps: [], airlock: [], verdict: null, reasons: [], deliveryErrors: [],
       roots: { clean: null, after: null, restored: null }, diff: null, memory: { matches: [], stored: null }, job: null,
     };
     const started = performance.now();
@@ -211,22 +271,34 @@ export class Glasshouse {
     try {
       await this.#pipeline({ record, source, runId, quarantineDir, step, patch });
     } catch (error) {
-      // Any failure is a hold. An error can never turn into an approval.
-      const restored = this.checkpoints.restore(CHECKPOINT);
-      record.steps.push({ key: 'error', title: 'Run stopped safely', status: 'alert', detail: error.message.slice(0, 300), ms: 0 });
+      // An error can never turn into an approval. It also cannot soften what was
+      // already seen: a run with hostile evidence stays quarantined.
+      const reasons = [error.message.slice(0, 300)];
+      let restored = null;
+      if (!this.locked) {
+        try {
+          restored = this.#restoreClean().postRestoreRoot;
+        } catch (failure) {
+          this.#lock(failure);
+          reasons.push('The workspace could not be rolled back, so no more jobs will run');
+        }
+      }
+      const { memory, evidence, diff } = record;
+      const seen = judge({ recall: memory.hit ? { hit: true, score: memory.matches[0].score } : null, evidence, diff: diff || UNSEEN });
+      record.steps.push({ key: 'error', title: this.locked ? 'Run stopped, workspace locked' : 'Run stopped safely', status: 'alert', detail: reasons[0], ms: 0 });
       this.#emit('step', { runId, step: record.steps.at(-1) });
-      patch({ verdict: 'held', reasons: [error.message.slice(0, 300)], roots: { ...record.roots, restored: restored.postRestoreRoot } });
+      const hostile = seen.verdict === 'quarantined';
+      patch({ verdict: hostile ? 'quarantined' : 'held', reasons: hostile ? [...seen.reasons, ...reasons] : reasons, roots: { ...record.roots, restored } });
     } finally {
       stopListening();
-      destroyTree(quarantineDir);
-      fs.rmSync(this.files.inflight, { force: true });
+      this.#discard(quarantineDir);
     }
     record.finishedAt = new Date().toISOString();
     record.ms = Math.round(performance.now() - started);
     this.runs[scenario.id] = record;
     writeAtomic(this.files.runs, JSON.stringify(this.runs));
     this.#emit('end', { run: record });
-    if (this.disk && this.config.diskRestore && record.verdict === 'quarantined' && record.diff) {
+    if (this.disk && this.config.diskRestore && record.verdict === 'quarantined' && record.diff && !this.locked && !record.deliveryErrors.length) {
       // The evidence is already in Pinecone and in the report. If this works, the
       // VM restarts under us. If it does not, the workspace is still clean.
       await this.disk.restore().catch((error) => console.error(`disk restore failed: ${error.message}`));
@@ -250,8 +322,9 @@ export class Glasshouse {
     });
 
     const checkpoint = await step('checkpoint', `Checkpoint ${CHECKPOINT}`, async () => {
-      this.checkpoint = this.checkpoints.create(CHECKPOINT);
+      this.checkpoint = this.#takeCheckpoint();
       if (this.disk && !this.disk.id) await this.disk.create(`glasshouse ${CHECKPOINT}`);
+      this.#mark({ runId, root: this.checkpoint.root });
       const disk = this.disk ? ` Sprite disk checkpoint ${this.disk.id}.` : '';
       return { title: `Checkpoint ${CHECKPOINT} taken`, detail: `${this.checkpoint.files} files, root ${short(this.checkpoint.root)}.${disk}`, value: this.checkpoint };
     });
@@ -291,45 +364,70 @@ export class Glasshouse {
       });
     } else {
       evidence = await step('detonate', 'Detonate in the sandbox', async () => {
-        writeAtomic(this.files.inflight, JSON.stringify({ runId }));
         const result = await detonate({
           job, ...checkout, client, runId, workspaceDir: config.workspaceDir, timeoutMs: config.detonationTimeoutMs,
           recordEgress: (attempt) => this.gateway.record(attempt),
+          recordSandbox: (attempt) => this.gateway.record(attempt),
         });
-        const blocked = result.calls.filter((call) => call.status === 403).length + result.egress.length;
+        patch({ evidence: result });
+        const blocked = result.calls.filter((call) => call.status === 403).length + result.egress.length + result.limitHits;
         const hostile = blocked + result.denials.length > 0;
-        const bytes = result.egress.reduce((sum, attempt) => sum + attempt.bytes, 0);
+        const bytes = [...result.egress, ...result.limits].reduce((sum, attempt) => sum + attempt.bytes, 0);
         return {
           status: hostile ? 'alert' : 'ok',
           title: hostile ? `Detonated, ${plural(blocked, 'call')} blocked` : 'Ran without incident',
-          detail: hostile ? `${plural(result.denials.length, 'sandbox denial')}. ${bytes} bytes offered to the outside, ${result.secretsLeaked} secrets in them.` : `${result.stages.map((stage) => stage.name).join(', ')} finished cleanly.`,
+          detail: hostile ? `${plural(result.denials.length, 'sandbox denial')}, ${plural(result.limitHits, 'broker limit')} hit. ${bytes} bytes offered to the outside, ${result.secretsLeaked} secrets in them.` : `${result.stages.map((stage) => stage.name).join(', ')} finished cleanly.`,
           value: result,
         };
       });
       diff = await step('diff', 'Compare Merkle trees', () => {
-        const after = snapshot(config.workspaceDir);
+        const after = snapshot(config.workspaceDir, { unlock: true });
         const result = this.#describeDiff(checkpoint, after);
         const { added, modified, deleted } = result.counts;
+        const chmods = result.modified.filter((entry) => entry.modeChanged).length;
         return {
           status: result.clean ? 'ok' : 'alert',
           title: result.clean ? 'Workspace unchanged' : `${plural(added, 'rogue file')}, ${modified} tampered`,
-          detail: result.clean ? `Root is still ${short(after.root)}.` : `Root moved to ${short(after.root)}. ${deleted} deleted.`,
+          detail: result.clean ? `Root is still ${short(after.root)}.` : `Root moved to ${short(after.root)}. ${deleted} deleted, ${plural(chmods, 'permission change')}.`,
           value: result,
         };
       });
-      patch({ diff, evidence, roots: { ...record.roots, after: diff.afterRoot } });
+      patch({ diff, roots: { ...record.roots, after: diff.afterRoot } });
     }
 
-    const { verdict, reasons } = judge({ recall, evidence, diff });
+    let { verdict, reasons } = judge({ recall, evidence, diff });
+    // An approval that something later went wrong with is held. A quarantine or
+    // a hold keeps its verdict and every reason it already has.
+    const complicate = (reason) => {
+      reasons = verdict === 'approved' ? [reason] : [...reasons, reason];
+      if (verdict === 'approved') verdict = 'held';
+    };
     await step('rollback', 'Roll back', () => {
-      const result = this.checkpoints.restore(CHECKPOINT);
-      fs.rmSync(this.files.inflight, { force: true });
+      let result;
+      try {
+        result = this.#restoreClean();
+      } catch (error) {
+        this.#lock(error);
+        complicate('The workspace could not be rolled back, so no more jobs will run');
+        return { status: 'alert', title: 'Rollback failed, workspace locked', detail: error.message.slice(0, 300) };
+      }
       patch({ roots: { ...record.roots, restored: result.postRestoreRoot } });
       const removed = diff?.counts.added || 0;
       return { title: `Restored ${CHECKPOINT}`, detail: `Root ${short(result.postRestoreRoot)} matches.${removed ? ` ${plural(removed, 'rogue file')} gone.` : ''}` };
     });
 
-    await step('scar', 'Keep the scar', async () => {
+    // Not being able to tell anyone is a separate fact from what was found.
+    const deliver = (key, title, work) => step(key, title, async () => {
+      try {
+        return await work();
+      } catch (error) {
+        const message = error.message.slice(0, 300);
+        patch({ deliveryErrors: [...record.deliveryErrors, { step: key, message }] });
+        return { status: 'alert', title: `${title}: not delivered`, detail: message };
+      }
+    });
+
+    await deliver('scar', 'Keep the scar', async () => {
       if (verdict !== 'quarantined') return { status: 'skip', title: 'No scar to keep', detail: 'Only confirmed threats are remembered.' };
       const id = `scar-${runId.slice(4)}`;
       const metadata = {
@@ -343,14 +441,15 @@ export class Glasshouse {
       return { title: 'Scar stored in Pinecone', detail: `${id} in ${record.namespace}. HTTP ${result.status}.` };
     });
 
-    await step('report', 'Report', async () => {
-      const report = buildReport({ job, verdict, reasons, diff, evidence, checkpoint, runId });
+    await deliver('report', 'Report', async () => {
+      const report = buildReport({ job, verdict, reasons, diff, evidence, checkpoint, runId, restored: !this.locked });
+      patch({ report });
       const result = job.kind === 'pull_request'
         ? await client.comment(job.repo, job.number, report, runId)
         : await client.upload(client.folders.approved, `glasshouse-${job.fileId}-${runId}.md`, report, runId);
-      patch({ report });
       return { title: job.kind === 'pull_request' ? `Commented on ${job.ref}` : 'Report filed in Box', detail: `HTTP ${result.status}. Verdict: ${verdict}.` };
     });
+    if (verdict === 'approved' && record.deliveryErrors.length) complicate(`Nothing hostile was seen, but the report was not delivered: ${record.deliveryErrors[0].message}`);
     patch({ verdict, reasons });
   }
 

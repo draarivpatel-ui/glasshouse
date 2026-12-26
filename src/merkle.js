@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const CHUNK = 1 << 20;
+const UNREADABLE = new Set(['EACCES', 'EPERM', 'ENAMETOOLONG', 'ENOENT']);
 
 export function sha256(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
@@ -26,8 +27,11 @@ function hashFile(file) {
 }
 
 // Node kinds are domain separated so a file can never hash like a directory.
-// Permission bits are part of the hash, so a chmod alone changes the root.
-export function snapshot(root) {
+// Permission bits are part of the hash, so a chmod alone changes the root. With
+// `unlock`, locked entries are recorded with the mode they were found with and
+// then opened, so that what they hide is listed. Use it only on a tree that is
+// about to be thrown away.
+export function snapshot(root, { unlock = false } = {}) {
   const entries = {};
   let bytes = 0;
   let files = 0;
@@ -37,22 +41,31 @@ export function snapshot(root) {
     try {
       return action();
     } catch (error) {
-      if (error.code === 'EACCES' || error.code === 'EPERM') return fallback;
+      if (UNREADABLE.has(error.code)) return fallback;
       throw error;
     }
   };
+  const open = (absolute, mode, bits) => {
+    if (unlock && (mode & bits) !== bits) readable(() => fs.chmodSync(absolute, mode | bits));
+  };
+  let top;
   const walk = (absolute, relative) => {
-    const stat = fs.lstatSync(absolute);
-    const mode = stat.mode & 0o777;
+    const stat = readable(() => fs.lstatSync(absolute), null);
+    const mode = stat ? stat.mode & 0o777 : 0;
     let node;
-    if (stat.isSymbolicLink()) {
+    if (!stat) {
+      // Too deep to name, or gone. It cannot be described, but it is not clean.
+      node = { type: 'other', size: 0, mode, hash: sha256('unreachable\0') };
+    } else if (stat.isSymbolicLink()) {
       const target = fs.readlinkSync(absolute);
       node = { type: 'link', target, size: target.length, mode: 0, hash: sha256(`link\0${target}`) };
     } else if (stat.isDirectory()) {
+      open(absolute, mode, 0o700);
       const names = readable(() => fs.readdirSync(absolute), []).sort();
       const children = names.map((name) => `${name}\0${walk(path.join(absolute, name), relative ? `${relative}/${name}` : name)}`);
-      node = { type: 'dir', size: 0, mode, hash: sha256(`dir\0${relative ? mode : 0}\0${children.join('\n')}`) };
+      node = { type: 'dir', size: 0, mode, hash: sha256(`dir\0${mode}\0${children.join('\n')}`) };
     } else if (stat.isFile()) {
+      open(absolute, mode, 0o400);
       const content = readable(() => hashFile(absolute), 'unreadable');
       node = { type: 'file', size: stat.size, mode, content, hash: sha256(`file\0${mode}\0${content}`) };
       bytes += stat.size;
@@ -61,15 +74,18 @@ export function snapshot(root) {
       node = { type: 'other', size: 0, mode, hash: sha256(`other\0${stat.mode}`) };
     }
     if (relative) entries[relative] = node;
+    else top = node;
     return node.hash;
   };
-  return { root: walk(root, ''), entries, files, bytes };
+  const hash = walk(root, '');
+  return { root: hash, type: top.type, mode: top.mode, entries, files, bytes };
 }
 
 export function diffSnapshots(before, after) {
   const added = [];
   const modified = [];
   const deleted = [];
+  if (before.mode !== after.mode) modified.push({ path: '.', type: 'dir', beforeBytes: 0, bytes: 0, delta: 0, beforeHash: before.root, hash: after.root, modeChanged: true, beforeMode: before.mode, mode: after.mode });
   const paths = [...new Set([...Object.keys(before.entries), ...Object.keys(after.entries)])].sort();
   for (const name of paths) {
     const a = before.entries[name];
@@ -79,7 +95,7 @@ export function diffSnapshots(before, after) {
     if (!a) added.push({ path: name, type: b.type, bytes: b.size, hash: b.hash });
     else if (!b) deleted.push({ path: name, type: a.type, bytes: a.size, hash: a.hash });
     else if (a.hash !== b.hash) {
-      modified.push({ path: name, type: b.type, beforeBytes: a.size, bytes: b.size, delta: b.size - a.size, beforeHash: a.hash, hash: b.hash, modeChanged: a.mode !== b.mode });
+      modified.push({ path: name, type: b.type, beforeBytes: a.size, bytes: b.size, delta: b.size - a.size, beforeHash: a.hash, hash: b.hash, modeChanged: a.type === b.type && a.mode !== b.mode, beforeMode: a.mode, mode: b.mode });
     }
   }
   const isFile = (entry) => entry.type !== 'dir';

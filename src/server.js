@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { BusyError, Glasshouse } from './agent.js';
+import { BusyError, Glasshouse, LockedError } from './agent.js';
 import { loadConfig, PROJECT_ROOT } from './config.js';
 import { AIRLOCK, connectorAccessPolicy, PROVIDERS } from './policy.js';
 import { getScenario } from './scenarios.js';
@@ -79,6 +79,7 @@ export function createServer(agent, { publicDir = path.join(PROJECT_ROOT, 'publi
         agent.runScenario(run[1]).catch((error) => console.error(`run failed: ${error.message}`));
       } catch (error) {
         if (error instanceof BusyError) return send(response, 429, { error: 'busy', message: error.message });
+        if (error instanceof LockedError) return send(response, 503, { error: 'locked', message: error.message });
         throw error;
       }
       return send(response, 202, { accepted: run[1] });
