@@ -36,7 +36,7 @@ could hold one.
 ## Live demo availability
 
 The public live Sprite at `https://glasshouse-caj2u.sprites.app` runs on Fly's
-$1.00 no-card free welcome credit and is available through December 31, 2026.
+`$1.00` no-card free welcome credit and is available through December 31, 2026.
 No credit card is attached. After that date the demo video, this public
 repository, and the one-command local run (`node src/server.js`) remain
 available permanently.

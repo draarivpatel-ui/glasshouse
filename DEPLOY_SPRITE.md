@@ -7,7 +7,7 @@ Run steps 1, 3, 4 and 7 on your own machine. Your Fly token stays there and neve
 enters the Sprite.
 
 > **Note on the public demo.** The live Sprite at
-> `https://glasshouse-caj2u.sprites.app` runs on Fly's $1.00 no-card free
+> `https://glasshouse-caj2u.sprites.app` runs on Fly's `$1.00` no-card free
 > welcome credit through December 31, 2026. No credit card is attached. The demo
 > video, the public repository, and `node src/server.js` for a local run remain
 > available permanently after that date.

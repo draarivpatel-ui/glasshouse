@@ -37,43 +37,93 @@ function gatewayKind(baseUrl) {
   return null;
 }
 
-// A Custom API connector is accepted for GitHub only when it is connected and
-// either its id matches GLASSHOUSE_GITHUB_CONNECTOR_ID or one of its identifying
-// fields names api.github.com. This keeps a random custom_api connector from
-// being mistaken for the GitHub one.
-function isGitHubCustomApi(connector, connectorId) {
-  if (!connector || typeof connector !== 'object') return false;
-  const type = String(connector.provider || connector.type || connector.connector_type || '');
-  if (type !== 'custom_api') return false;
-  const state = String(connector.match || connector.status || connector.state || 'connected');
-  if (state !== 'connected') return false;
-  if (connectorId && String(connector.id || '') === String(connectorId)) return true;
-  const haystack = [connector.upstream_host, connector.upstream_url, connector.display_name, connector.name]
+// Extracts the connector id from a gateway URL `/v1/gateway/<type>/<id>`.
+function gatewayConnectorId(baseUrl) {
+  const m = String(baseUrl || '').match(/^http:\/\/sprite\.internal\/v1\/gateway\/(?:github|custom_api)\/([^/?#]+)/);
+  return m ? m[1] : '';
+}
+
+function hasExplicitUpstream(connector) {
+  return Boolean(
+    (typeof connector?.upstream_host === 'string' && connector.upstream_host.trim()) ||
+    (typeof connector?.upstream_url === 'string' && connector.upstream_url.trim())
+  );
+}
+
+function matchesGitHubUpstream(connector) {
+  const haystack = [connector?.upstream_host, connector?.upstream_url, connector?.display_name, connector?.name]
     .filter((value) => typeof value === 'string')
     .join(' ')
     .toLowerCase();
   return haystack.includes('api.github.com');
 }
 
-// Parses `sprite-env connectors list` output. Accepts a bare array or an object
-// with a connectors, connections or items array.
-function parseConnectorList(stdout) {
-  const data = JSON.parse(stdout);
-  if (Array.isArray(data)) return data;
-  for (const key of ['connectors', 'connections', 'items']) {
-    if (Array.isArray(data?.[key])) return data[key];
-  }
-  return [];
+function matchesPinnedId(connector, connectorId) {
+  if (!connectorId) return true;
+  const want = String(connectorId);
+  const id = String(connector?.id || connector?.connection_id || gatewayConnectorId(connector?.gateway_base_url) || '');
+  return id === want;
 }
 
-// GitHub discovery prefers the OAuth `github` connector but falls back to a
-// Custom API connector that fronts the api.github.com upstream with a
-// fine-grained personal access token. The fallback scans
-// `sprite-env connectors list` for a
-// connected custom_api connector whose upstream is api.github.com or whose id
-// matches GLASSHOUSE_GITHUB_CONNECTOR_ID. Both paths return the same zero-key
-// gateway_base_url; only the honest kind label differs.
+// A Custom API connector is accepted for GitHub only when it is explicitly
+// connected (never defaulting unknown state to connected), respects any
+// pinned GLASSHOUSE_GITHUB_CONNECTOR_ID, and fronts api.github.com (never an
+// unrelated upstream host).
+function isGitHubCustomApi(connector, connectorId, { requireConnectedState = true } = {}) {
+  if (!connector || typeof connector !== 'object') return false;
+  const type = String(connector.provider || connector.type || connector.connector_type || gatewayKind(connector.gateway_base_url) || '');
+  if (type !== 'custom_api') return false;
+  if (requireConnectedState) {
+    const state = String(connector.match || connector.status || connector.state || '');
+    if (state !== 'connected') return false;
+  }
+  if (connectorId) {
+    if (!matchesPinnedId(connector, connectorId)) return false;
+    if (hasExplicitUpstream(connector) && !matchesGitHubUpstream(connector)) return false;
+    return true;
+  }
+  return matchesGitHubUpstream(connector);
+}
+
+// Parses `sprite-env connectors list` output. Accepts a bare array or an object
+// with a `connections` (already-connected bucket in sprite-env), `connectors`
+// or `items` array.
+function parseConnectorList(stdout) {
+  const data = JSON.parse(stdout);
+  if (Array.isArray(data)) return { items: data, fromConnectionsBucket: false };
+  if (Array.isArray(data?.connections)) return { items: data.connections, fromConnectionsBucket: true };
+  for (const key of ['connectors', 'items']) {
+    if (Array.isArray(data?.[key])) return { items: data[key], fromConnectionsBucket: false };
+  }
+  return { items: [], fromConnectionsBucket: false };
+}
+
+// GitHub discovery pins GLASSHOUSE_GITHUB_CONNECTOR_ID first when set so a
+// broader OAuth connector can never override an explicit pin. Without a pin,
+// it checks `sprite-env connectors find <query>` and then falls back to
+// scanning `sprite-env connectors list` for a connected custom_api connector
+// fronting api.github.com. Both paths return the same zero-key gateway URL.
 export async function discoverGitHubConnector(exec = run, { query = 'github', connectorId = null } = {}) {
+  // When GLASSHOUSE_GITHUB_CONNECTOR_ID is pinned, resolve that exact id from
+  // `connectors list` only, so an unpinned OAuth connector can never override it.
+  if (connectorId) {
+    try {
+      const { stdout } = await exec('sprite-env', ['connectors', 'list'], { timeout: 15_000 });
+      const { items, fromConnectionsBucket } = parseConnectorList(stdout);
+      const match = items.find((connector) => isGitHubCustomApi(connector, connectorId, { requireConnectedState: !fromConnectionsBucket }));
+      if (!match) {
+        return { provider: 'github', match: 'none', reason: `pinned custom_api connector ${connectorId} not connected` };
+      }
+      const baseUrl = match.gateway_base_url;
+      if (gatewayKind(baseUrl) === 'custom_api' && String(baseUrl).startsWith('http://sprite.internal/v1/gateway/')) {
+        return { provider: 'github', match: 'connected', baseUrl, kind: 'custom_api' };
+      }
+      return { provider: 'github', match: 'error', reason: 'pinned custom_api connector has an unexpected gateway URL' };
+    } catch (error) {
+      return { provider: 'github', match: 'error', reason: error.code === 'ENOENT' ? 'sprite-env not found' : `list failed: ${error.message.slice(0, 160)}` };
+    }
+  }
+
   // Step 1: try the direct find, using the configured query (default `github`).
   let direct;
   try {
@@ -82,10 +132,17 @@ export async function discoverGitHubConnector(exec = run, { query = 'github', co
     const baseUrl = result.connector?.gateway_base_url;
     if (result.match === 'connected') {
       const kind = gatewayKind(baseUrl);
-      if (kind && String(baseUrl).startsWith('http://sprite.internal/v1/gateway/')) {
+      if (kind === 'github' && String(baseUrl).startsWith('http://sprite.internal/v1/gateway/github/')) {
         return { provider: 'github', match: 'connected', baseUrl, kind };
       }
-      direct = { provider: 'github', match: 'error', reason: 'unexpected gateway URL' };
+      if (kind === 'custom_api' && String(baseUrl).startsWith('http://sprite.internal/v1/gateway/custom_api/')) {
+        if (isGitHubCustomApi(result.connector, null, { requireConnectedState: false })) {
+          return { provider: 'github', match: 'connected', baseUrl, kind: 'custom_api' };
+        }
+        direct = { provider: 'github', match: 'error', reason: 'custom_api connector does not match api.github.com' };
+      } else {
+        direct = { provider: 'github', match: 'error', reason: 'unexpected gateway URL' };
+      }
     } else {
       direct = { provider: 'github', match: result.match || 'none', reason: String(result.connector?.access_reason || result.next_step?.message || `connector is ${result.match || 'missing'}`).slice(0, 200) };
     }
@@ -97,12 +154,11 @@ export async function discoverGitHubConnector(exec = run, { query = 'github', co
   let listed;
   try {
     const { stdout } = await exec('sprite-env', ['connectors', 'list'], { timeout: 15_000 });
-    const connectors = parseConnectorList(stdout);
-    const match = connectors.find((connector) => isGitHubCustomApi(connector, connectorId));
+    const { items, fromConnectionsBucket } = parseConnectorList(stdout);
+    const match = items.find((connector) => isGitHubCustomApi(connector, null, { requireConnectedState: !fromConnectionsBucket }));
     if (match) {
       const baseUrl = match.gateway_base_url;
-      const kind = gatewayKind(baseUrl);
-      if (kind && String(baseUrl).startsWith('http://sprite.internal/v1/gateway/')) {
+      if (gatewayKind(baseUrl) === 'custom_api' && String(baseUrl).startsWith('http://sprite.internal/v1/gateway/custom_api/')) {
         return { provider: 'github', match: 'connected', baseUrl, kind: 'custom_api' };
       }
       listed = { provider: 'github', match: 'error', reason: 'custom_api connector has an unexpected gateway URL' };
@@ -113,10 +169,6 @@ export async function discoverGitHubConnector(exec = run, { query = 'github', co
     listed = { provider: 'github', match: 'error', reason: error.code === 'ENOENT' ? 'sprite-env not found' : `list failed: ${error.message.slice(0, 160)}` };
   }
 
-  // Report the more informative of the two failures. A direct `none` or
-  // `restricted` means the OAuth connector is simply absent, so the list
-  // result is more useful. A hard error from the find is kept unless the list
-  // also errored.
   if (direct.match === 'error' && listed.match !== 'error') return listed;
   return direct;
 }
