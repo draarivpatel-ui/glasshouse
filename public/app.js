@@ -23,9 +23,18 @@ function renderTelemetry(state) {
   renderAudit(state.audit);
   $('checkpoint').textContent = state.checkpoint.disk ? `${state.checkpoint.id} (${state.checkpoint.disk})` : state.checkpoint.id;
   $('root').textContent = state.checkpoint.root.slice(0, 12);
-  const live = Object.values(state.connectors).filter((connector) => connector.transport === 'live').map((connector) => connector.provider);
-  const total = Object.keys(state.connectors).length;
-  $('transport').textContent = live.length === 0 ? 'simulated' : live.length === total ? 'live' : `${live.join(', ')} live, others simulated`;
+  const connectors = Object.values(state.connectors);
+  const live = connectors.filter((connector) => connector.transport === 'live');
+  const total = connectors.length;
+  if (live.length === 0) {
+    $('transport').textContent = 'simulated';
+  } else if (live.length === total) {
+    const kinds = [...new Set(live.map((connector) => connector.label || `live (${connector.kind || connector.provider})`))];
+    $('transport').textContent = kinds.length === 1 ? kinds[0] : kinds.join(', ');
+  } else {
+    const labels = live.map((connector) => connector.label || `live (${connector.kind || connector.provider})`);
+    $('transport').textContent = `${labels.join(', ')}, others simulated`;
+  }
 }
 
 function renderAudit(audit) {

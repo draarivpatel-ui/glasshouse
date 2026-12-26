@@ -25,7 +25,100 @@ export async function discoverConnector(provider, exec = run) {
   if (!String(baseUrl).startsWith(`http://sprite.internal/v1/gateway/${provider}/`)) {
     return { provider, match: 'error', reason: 'unexpected gateway URL' };
   }
-  return { provider, match: 'connected', baseUrl };
+  return { provider, match: 'connected', baseUrl, kind: provider };
+}
+
+// The gateway URL path names the connector type: /v1/gateway/github/ for the
+// OAuth connector, /v1/gateway/custom_api/ for a Custom API connector.
+function gatewayKind(baseUrl) {
+  const url = String(baseUrl || '');
+  if (url.includes('/v1/gateway/custom_api/')) return 'custom_api';
+  if (url.includes('/v1/gateway/github/')) return 'github';
+  return null;
+}
+
+// A Custom API connector is accepted for GitHub only when it is connected and
+// either its id matches GLASSHOUSE_GITHUB_CONNECTOR_ID or one of its identifying
+// fields names api.github.com. This keeps a random custom_api connector from
+// being mistaken for the GitHub one.
+function isGitHubCustomApi(connector, connectorId) {
+  if (!connector || typeof connector !== 'object') return false;
+  const type = String(connector.provider || connector.type || connector.connector_type || '');
+  if (type !== 'custom_api') return false;
+  const state = String(connector.match || connector.status || connector.state || 'connected');
+  if (state !== 'connected') return false;
+  if (connectorId && String(connector.id || '') === String(connectorId)) return true;
+  const haystack = [connector.upstream_host, connector.upstream_url, connector.display_name, connector.name]
+    .filter((value) => typeof value === 'string')
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes('api.github.com');
+}
+
+// Parses `sprite-env connectors list` output. Accepts a bare array or an object
+// with a connectors, connections or items array.
+function parseConnectorList(stdout) {
+  const data = JSON.parse(stdout);
+  if (Array.isArray(data)) return data;
+  for (const key of ['connectors', 'connections', 'items']) {
+    if (Array.isArray(data?.[key])) return data[key];
+  }
+  return [];
+}
+
+// GitHub discovery prefers the OAuth `github` connector but falls back to a
+// Custom API connector that fronts the api.github.com upstream with a
+// fine-grained personal access token. The fallback scans
+// `sprite-env connectors list` for a
+// connected custom_api connector whose upstream is api.github.com or whose id
+// matches GLASSHOUSE_GITHUB_CONNECTOR_ID. Both paths return the same zero-key
+// gateway_base_url; only the honest kind label differs.
+export async function discoverGitHubConnector(exec = run, { query = 'github', connectorId = null } = {}) {
+  // Step 1: try the direct find, using the configured query (default `github`).
+  let direct;
+  try {
+    const { stdout } = await exec('sprite-env', ['connectors', 'find', query], { timeout: 15_000 });
+    const result = JSON.parse(stdout);
+    const baseUrl = result.connector?.gateway_base_url;
+    if (result.match === 'connected') {
+      const kind = gatewayKind(baseUrl);
+      if (kind && String(baseUrl).startsWith('http://sprite.internal/v1/gateway/')) {
+        return { provider: 'github', match: 'connected', baseUrl, kind };
+      }
+      direct = { provider: 'github', match: 'error', reason: 'unexpected gateway URL' };
+    } else {
+      direct = { provider: 'github', match: result.match || 'none', reason: String(result.connector?.access_reason || result.next_step?.message || `connector is ${result.match || 'missing'}`).slice(0, 200) };
+    }
+  } catch (error) {
+    direct = { provider: 'github', match: 'error', reason: error.code === 'ENOENT' ? 'sprite-env not found' : `discovery failed: ${error.message.slice(0, 160)}` };
+  }
+
+  // Step 2: fall back to scanning the connector list for a custom_api GitHub.
+  let listed;
+  try {
+    const { stdout } = await exec('sprite-env', ['connectors', 'list'], { timeout: 15_000 });
+    const connectors = parseConnectorList(stdout);
+    const match = connectors.find((connector) => isGitHubCustomApi(connector, connectorId));
+    if (match) {
+      const baseUrl = match.gateway_base_url;
+      const kind = gatewayKind(baseUrl);
+      if (kind && String(baseUrl).startsWith('http://sprite.internal/v1/gateway/')) {
+        return { provider: 'github', match: 'connected', baseUrl, kind: 'custom_api' };
+      }
+      listed = { provider: 'github', match: 'error', reason: 'custom_api connector has an unexpected gateway URL' };
+    } else {
+      listed = { provider: 'github', match: 'none', reason: 'no connected custom_api connector for api.github.com' };
+    }
+  } catch (error) {
+    listed = { provider: 'github', match: 'error', reason: error.code === 'ENOENT' ? 'sprite-env not found' : `list failed: ${error.message.slice(0, 160)}` };
+  }
+
+  // Report the more informative of the two failures. A direct `none` or
+  // `restricted` means the OAuth connector is simply absent, so the list
+  // result is more useful. A hard error from the find is kept unless the list
+  // also errored.
+  if (direct.match === 'error' && listed.match !== 'error') return listed;
+  return direct;
 }
 
 const REQUIRED = {
@@ -45,15 +138,25 @@ export async function resolveBackends(config, { fixtures, exec, fetchImpl } = {}
   const backends = {};
   const transports = {};
   await Promise.all(PROVIDERS.map(async (provider) => {
-    let found = { match: 'local', reason: 'local mode' };
+    let found = { match: 'local', reason: 'local mode', kind: null };
     if (config.mode === 'sprite') {
-      found = await discoverConnector(provider, exec);
+      found = provider === 'github'
+        ? await discoverGitHubConnector(exec, { query: config.live.githubConnectorQuery, connectorId: config.live.githubConnectorId })
+        : await discoverConnector(provider, exec);
       const missing = REQUIRED[provider](config.live);
       if (found.match === 'connected' && missing) found = { ...found, match: 'unconfigured', reason: missing };
     }
     const live = found.match === 'connected';
+    const kind = live ? (found.kind || provider) : null;
     backends[provider] = live ? new ForwardBackend({ provider, baseUrl: found.baseUrl, pineconeIndex: config.live.pineconeIndex, fetchImpl }) : simulated[provider];
-    transports[provider] = { provider, transport: live ? 'live' : 'simulated', match: found.match, reason: live ? null : found.reason };
+    transports[provider] = {
+      provider,
+      transport: live ? 'live' : 'simulated',
+      kind,
+      label: live ? `live (${kind})` : 'simulated',
+      match: found.match,
+      reason: live ? null : found.reason,
+    };
   }));
   return { backends, transports, simulated };
 }

@@ -6,6 +6,12 @@ flyctl 0.5.34 or later. Replace `my-org`, `OWNER/REPO` and the folder ids.
 Run steps 1, 3, 4 and 7 on your own machine. Your Fly token stays there and never
 enters the Sprite.
 
+> **Note on the public demo.** The live Sprite at
+> `https://glasshouse-caj2u.sprites.app` runs on Fly's $1.00 no-card free
+> welcome credit through December 31, 2026. No credit card is attached. The demo
+> video, the public repository, and `node src/server.js` for a local run remain
+> available permanently after that date.
+
 ## 1. Create the Sprite
 
 ```sh
@@ -30,6 +36,35 @@ Glasshouse holds every job instead of running it with an open network.
 In the Fly.io dashboard, open **Sprites**, then **Connectors**, and add GitHub,
 Box and Pinecone. For Pinecone, first create an index with dimension `256` and
 metric `cosine`, named `glasshouse-scars`.
+
+### GitHub: Custom API connector (recommended) or OAuth
+
+For least privilege, prefer a **Custom API** connector over the built-in OAuth
+`github` connector:
+
+1. In the Fly.io dashboard, add a **Custom API** connector with upstream
+   `https://api.github.com`.
+2. Create a GitHub fine-grained personal access token scoped to ONLY your
+   demo repository (`OWNER/REPO`), with these permissions:
+   - `Pull requests: Read and write`
+   - `Issues: Read and write`
+   - `Contents: Read-only`
+3. Store that token as the credential on the Custom API connector. The token
+   never enters the Sprite; the connector gateway injects it upstream.
+4. Optionally set `GLASSHOUSE_GITHUB_CONNECTOR_ID` to the connector's id, or
+   set `GLASSHOUSE_GITHUB_CONNECTOR_QUERY` to change the name used with
+   `sprite-env connectors find` (default `github`).
+
+Glasshouse tries `sprite-env connectors find <query>` first. If that does not
+return a connected connector, it scans `sprite-env connectors list` for a
+connected `custom_api` connector whose `upstream_host`, `upstream_url`,
+`display_name` or `name` mentions `api.github.com`, or whose `id` matches
+`GLASSHOUSE_GITHUB_CONNECTOR_ID`. The flight deck labels the result honestly as
+`live (custom_api)` or `live (github)`.
+
+The OAuth `github` connector also works. It requests the classic `repo` scope,
+which spans every private repository in the account, so the Custom API path is
+preferred for strict least privilege.
 
 ## 4. Install the access policies
 
@@ -101,12 +136,15 @@ Three details matter here:
 
 ```sh
 sprite-env connectors find github
+sprite-env connectors list
 sprite-env connectors find box
 sprite-env connectors find pinecone
 ```
 
-Each should report `"match": "connected"`. Then confirm a refusal at the
-connector itself:
+The GitHub find or the list scan should report `"match": "connected"` for
+either the OAuth `github` connector or a `custom_api` connector fronting
+`api.github.com`. Each should report `"match": "connected"`. Then confirm a
+refusal at the connector itself:
 
 ```sh
 gateway=$(sprite-env connectors find github | jq -er 'select(.match == "connected") | .connector.gateway_base_url')
@@ -128,6 +166,9 @@ cat > ~/glasshouse/start.sh <<'EOF'
 cd ~/glasshouse || exit 1
 export GLASSHOUSE_MODE=sprite PORT=8080
 export GLASSHOUSE_GITHUB_REPO=OWNER/REPO
+# Optional: pin the Custom API connector id, or change the find query.
+# export GLASSHOUSE_GITHUB_CONNECTOR_ID=conn_xxx
+# export GLASSHOUSE_GITHUB_CONNECTOR_QUERY=github
 export GLASSHOUSE_PR_POISONED=1 GLASSHOUSE_PR_BENIGN=2 GLASSHOUSE_PR_REPEAT=3
 export GLASSHOUSE_BOX_QUARANTINE_FOLDER=QUARANTINE_FOLDER_ID
 export GLASSHOUSE_BOX_APPROVED_FOLDER=APPROVED_FOLDER_ID

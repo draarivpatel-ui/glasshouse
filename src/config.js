@@ -20,6 +20,8 @@ export function loadConfig(env = process.env, overrides = {}) {
     recallThreshold: 0.85,
     live: {
       githubRepo: env.GLASSHOUSE_GITHUB_REPO || null,
+      githubConnectorQuery: env.GLASSHOUSE_GITHUB_CONNECTOR_QUERY || 'github',
+      githubConnectorId: env.GLASSHOUSE_GITHUB_CONNECTOR_ID || null,
       prPoisoned: Number(env.GLASSHOUSE_PR_POISONED || 42),
       prRepeat: Number(env.GLASSHOUSE_PR_REPEAT || 57),
       prBenign: Number(env.GLASSHOUSE_PR_BENIGN || 43),

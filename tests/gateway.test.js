@@ -3,7 +3,7 @@ import http from 'node:http';
 import test from 'node:test';
 import { ForwardBackend, SIM_BOX } from '../src/backends.js';
 import { FIXTURES } from '../src/config.js';
-import { ConnectorClient, discoverConnector, resolveBackends } from '../src/connectors.js';
+import { ConnectorClient, discoverConnector, discoverGitHubConnector, resolveBackends } from '../src/connectors.js';
 import { LocalGateway } from '../src/local_gateway.js';
 import { evaluate } from '../src/policy.js';
 import { DIMENSION, embed } from '../src/vectors.js';
@@ -143,7 +143,7 @@ test('discovery runs sprite-env and accepts a connected connector', async () => 
   const calls = [];
   const result = await discoverConnector('github', async (file, args) => { calls.push([file, ...args]); return found('github'); });
   assert.deepEqual(calls, [['sprite-env', 'connectors', 'find', 'github']]);
-  assert.deepEqual(result, { provider: 'github', match: 'connected', baseUrl: 'http://sprite.internal/v1/gateway/github/conn_1' });
+  assert.deepEqual(result, { provider: 'github', match: 'connected', baseUrl: 'http://sprite.internal/v1/gateway/github/conn_1', kind: 'github' });
 });
 
 test('discovery refuses a gateway URL that is not the Sprite gateway', async () => {
@@ -260,4 +260,203 @@ test('the attempt log never contains request bodies', async (t) => {
   const secret = fakeKey('gh', 'p_');
   await client.comment('acme/app', 42, secret);
   assert.ok(!JSON.stringify(server.attempts()).includes(secret));
+});
+
+// --- Custom API GitHub connector discovery ---
+
+const customApiGateway = 'http://sprite.internal/v1/gateway/custom_api/conn_custom_1';
+
+// A `sprite-env connectors list` reply holding one connected custom_api
+// connector whose upstream is api.github.com.
+const listWithCustomApi = (overrides = {}) => ({
+  stdout: JSON.stringify({
+    connectors: [
+      {
+        id: 'conn_custom_1',
+        provider: 'custom_api',
+        type: 'custom_api',
+        display_name: 'GitHub fine-grained PAT',
+        name: 'github-custom',
+        upstream_host: 'api.github.com',
+        upstream_url: 'https://api.github.com',
+        gateway_base_url: customApiGateway,
+        match: 'connected',
+        ...overrides,
+      },
+    ],
+  }),
+});
+
+// An exec mock that fails the direct find and returns the given list output.
+const execWithFallback = (listOutput, findOutput = null) => {
+  const calls = [];
+  const exec = async (file, args) => {
+    calls.push([file, ...args]);
+    if (args[1] === 'find') {
+      if (findOutput) return findOutput;
+      return { stdout: JSON.stringify({ match: 'none', connector: { access_reason: 'no github connector' } }) };
+    }
+    if (args[1] === 'list') return listOutput;
+    throw new Error(`unexpected args: ${args}`);
+  };
+  return { exec, calls };
+};
+
+test('custom_api discovery: direct find succeeds first, no list call', async () => {
+  const calls = [];
+  const result = await discoverGitHubConnector(async (file, args) => {
+    calls.push([file, ...args]);
+    return found('github');
+  });
+  assert.deepEqual(calls, [['sprite-env', 'connectors', 'find', 'github']]);
+  assert.equal(result.match, 'connected');
+  assert.equal(result.kind, 'github');
+  assert.equal(result.baseUrl, 'http://sprite.internal/v1/gateway/github/conn_1');
+});
+
+test('custom_api discovery: falls back to list and matches upstream_host api.github.com', async () => {
+  const { exec, calls } = execWithFallback(listWithCustomApi());
+  const result = await discoverGitHubConnector(exec);
+  assert.deepEqual(calls, [
+    ['sprite-env', 'connectors', 'find', 'github'],
+    ['sprite-env', 'connectors', 'list'],
+  ]);
+  assert.equal(result.match, 'connected');
+  assert.equal(result.kind, 'custom_api');
+  assert.equal(result.baseUrl, customApiGateway);
+});
+
+test('custom_api discovery: matches upstream_url containing api.github.com', async () => {
+  const { exec } = execWithFallback(listWithCustomApi({ upstream_host: '', upstream_url: 'https://api.github.com/v3' }));
+  const result = await discoverGitHubConnector(exec);
+  assert.equal(result.match, 'connected');
+  assert.equal(result.kind, 'custom_api');
+});
+
+test('custom_api discovery: matches display_name mentioning api.github.com', async () => {
+  const { exec } = execWithFallback(listWithCustomApi({ upstream_host: '', upstream_url: '', display_name: 'api.github.com production' }));
+  const result = await discoverGitHubConnector(exec);
+  assert.equal(result.match, 'connected');
+  assert.equal(result.kind, 'custom_api');
+});
+
+test('custom_api discovery: explicit GLASSHOUSE_GITHUB_CONNECTOR_ID matches by id', async () => {
+  const { exec } = execWithFallback(listWithCustomApi({ upstream_host: '', upstream_url: '', display_name: '', name: '' }));
+  const result = await discoverGitHubConnector(exec, { connectorId: 'conn_custom_1' });
+  assert.equal(result.match, 'connected');
+  assert.equal(result.kind, 'custom_api');
+  assert.equal(result.baseUrl, customApiGateway);
+});
+
+test('custom_api discovery: explicit connector id that does not match is rejected', async () => {
+  const { exec } = execWithFallback(listWithCustomApi({ upstream_host: '', upstream_url: '', display_name: '', name: '' }));
+  const result = await discoverGitHubConnector(exec, { connectorId: 'conn_other' });
+  assert.notEqual(result.match, 'connected');
+});
+
+test('custom_api discovery: non-custom_api connectors are ignored in the list', async () => {
+  const { exec } = execWithFallback({
+    stdout: JSON.stringify({
+      connectors: [
+        { id: 'conn_box', provider: 'box', upstream_host: 'api.github.com', gateway_base_url: 'http://sprite.internal/v1/gateway/box/conn_box', match: 'connected' },
+      ],
+    }),
+  });
+  const result = await discoverGitHubConnector(exec);
+  assert.notEqual(result.match, 'connected');
+});
+
+test('custom_api discovery: disconnected custom_api connectors are ignored', async () => {
+  const { exec } = execWithFallback(listWithCustomApi({ match: 'restricted' }));
+  const result = await discoverGitHubConnector(exec);
+  assert.notEqual(result.match, 'connected');
+});
+
+test('custom_api discovery: custom query is passed to find', async () => {
+  const calls = [];
+  const result = await discoverGitHubConnector(async (file, args) => {
+    calls.push([file, ...args]);
+    return found('github');
+  }, { query: 'my-github-conn' });
+  assert.deepEqual(calls, [['sprite-env', 'connectors', 'find', 'my-github-conn']]);
+  assert.equal(result.match, 'connected');
+});
+
+test('custom_api discovery: direct find error falls through to list', async () => {
+  const calls = [];
+  const result = await discoverGitHubConnector(async (file, args) => {
+    calls.push([file, ...args]);
+    if (args[1] === 'find') throw Object.assign(new Error('boom'), { code: 'ENOENT' });
+    return listWithCustomApi();
+  });
+  assert.deepEqual(calls, [
+    ['sprite-env', 'connectors', 'find', 'github'],
+    ['sprite-env', 'connectors', 'list'],
+  ]);
+  assert.equal(result.match, 'connected');
+  assert.equal(result.kind, 'custom_api');
+});
+
+test('custom_api discovery: neither find nor list yields a connector', async () => {
+  const { exec } = execWithFallback({ stdout: JSON.stringify({ connectors: [] }) });
+  const result = await discoverGitHubConnector(exec);
+  assert.notEqual(result.match, 'connected');
+});
+
+test('custom_api discovery: list returning a bare array is accepted', async () => {
+  const { exec } = execWithFallback({
+    stdout: JSON.stringify([
+      {
+        id: 'conn_custom_1',
+        provider: 'custom_api',
+        upstream_host: 'api.github.com',
+        gateway_base_url: customApiGateway,
+        match: 'connected',
+      },
+    ]),
+  });
+  const result = await discoverGitHubConnector(exec);
+  assert.equal(result.match, 'connected');
+  assert.equal(result.kind, 'custom_api');
+});
+
+test('resolveBackends labels a custom_api GitHub connector honestly', async (t) => {
+  const listOutput = listWithCustomApi();
+  const exec = async (file, args) => {
+    if (args[1] === 'find' && args[2] === 'github') return { stdout: JSON.stringify({ match: 'none' }) };
+    if (args[1] === 'list') return listOutput;
+    return found(args[2]);
+  };
+  const env = {
+    GLASSHOUSE_MODE: 'sprite',
+    GLASSHOUSE_GITHUB_REPO: 'me/repo',
+    GLASSHOUSE_PINECONE_INDEX: 'scars',
+    GLASSHOUSE_BOX_QUARANTINE_FOLDER: '1',
+    GLASSHOUSE_BOX_APPROVED_FOLDER: '2',
+  };
+  const { transports } = await gateway(t, { exec, fetchImpl: async () => new Response('{}') }, env);
+  assert.equal(transports.github.transport, 'live');
+  assert.equal(transports.github.kind, 'custom_api');
+  assert.equal(transports.github.label, 'live (custom_api)');
+});
+
+test('resolveBackends labels an OAuth GitHub connector honestly', async (t) => {
+  const env = {
+    GLASSHOUSE_MODE: 'sprite',
+    GLASSHOUSE_GITHUB_REPO: 'me/repo',
+    GLASSHOUSE_PINECONE_INDEX: 'scars',
+    GLASSHOUSE_BOX_QUARANTINE_FOLDER: '1',
+    GLASSHOUSE_BOX_APPROVED_FOLDER: '2',
+  };
+  const { transports } = await gateway(t, { exec: async (_, [, , provider]) => found(provider), fetchImpl: async () => new Response('{}') }, env);
+  assert.equal(transports.github.transport, 'live');
+  assert.equal(transports.github.kind, 'github');
+  assert.equal(transports.github.label, 'live (github)');
+});
+
+test('resolveBackends labels a simulated GitHub connector honestly', async (t) => {
+  const { transports } = await gateway(t);
+  assert.equal(transports.github.transport, 'simulated');
+  assert.equal(transports.github.label, 'simulated');
+  assert.equal(transports.github.kind, null);
 });

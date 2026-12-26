@@ -77,7 +77,13 @@ export class LocalGateway {
     const body = await readBody(request);
     if (request.method === 'GET' && request.url === '/v1/gateway/list') {
       return this.#reply(response, 200, {
-        connections: PROVIDERS.filter((p) => this.backends[p]).map((provider) => ({ provider, gateway_base_url: `${this.url}/v1/gateway/${provider}/airlock`, transport: this.transports[provider]?.transport || 'simulated' })),
+        connections: PROVIDERS.filter((p) => this.backends[p]).map((provider) => ({
+          provider,
+          gateway_base_url: `${this.url}/v1/gateway/${provider}/airlock`,
+          transport: this.transports[provider]?.transport || 'simulated',
+          kind: this.transports[provider]?.kind || null,
+          label: this.transports[provider]?.label || 'simulated',
+        })),
       });
     }
     const match = /^\/v1\/gateway\/([a-z0-9_-]+)\/([\w.-]+)(\/.*)$/i.exec(request.url);

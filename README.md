@@ -9,6 +9,38 @@ before it runs. The body heals and the scars stay.
 It is built for Fly.io Sprites 2 and Sprites Connectors (GitHub, Box and
 Pinecone). It has no npm dependencies.
 
+## Connectors and least privilege
+
+Glasshouse can reach GitHub through either of two Sprites Connectors:
+
+- **Custom API connector (preferred).** A Custom API connector whose upstream is
+  `https://api.github.com` holds a single fine-grained GitHub personal access
+  token scoped to one repository, with only `Pull requests: Read and write`,
+  `Issues: Read and write` and `Contents: Read-only`. This is least privilege:
+  the token cannot touch any other repository or account resource. Set
+  `GLASSHOUSE_GITHUB_CONNECTOR_ID` to pin the exact connector id, or let
+  Glasshouse discover it by scanning `sprite-env connectors list` for a
+  connected `custom_api` connector whose upstream names `api.github.com`.
+- **OAuth GitHub connector.** Fly's built-in `github` connector uses OAuth and
+  requests the classic `repo` scope, which spans every private repository in
+  the account. Glasshouse still supports it; set
+  `GLASSHOUSE_GITHUB_CONNECTOR_QUERY` to change the name passed to
+  `sprite-env connectors find`.
+
+Discovery tries the direct find first, then falls back to the Custom API scan.
+The flight deck labels each connector honestly as `live (github)`,
+`live (custom_api)` or `simulated`. No credential ever enters the Sprite: the
+connector gateway adds it upstream, and the Glasshouse client has no field that
+could hold one.
+
+## Live demo availability
+
+The public live Sprite at `https://glasshouse-caj2u.sprites.app` runs on Fly's
+$1.00 no-card free welcome credit and is available through December 31, 2026.
+No credit card is attached. After that date the demo video, this public
+repository, and the one-command local run (`node src/server.js`) remain
+available permanently.
+
 ![The flight deck after a poisoned pull request](docs/flight-deck.png)
 
 ## Run it
