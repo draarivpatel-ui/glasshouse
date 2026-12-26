@@ -27,10 +27,10 @@ function hashFile(file) {
 }
 
 // Node kinds are domain separated so a file can never hash like a directory.
-// Permission bits are part of the hash, so a chmod alone changes the root. With
-// `unlock`, locked entries are recorded with the mode they were found with and
-// then opened, so that what they hide is listed. Use it only on a tree that is
-// about to be thrown away.
+// Permission bits including setuid, setgid and sticky are part of the hash, so
+// a chmod alone changes the root. With `unlock`, locked entries are recorded
+// with the mode they were found with and then opened, so that what they hide
+// is listed. Use it only on a tree that is about to be thrown away.
 export function snapshot(root, { unlock = false } = {}) {
   const entries = {};
   let bytes = 0;
@@ -51,7 +51,7 @@ export function snapshot(root, { unlock = false } = {}) {
   let top;
   const walk = (absolute, relative) => {
     const stat = readable(() => fs.lstatSync(absolute), null);
-    const mode = stat ? stat.mode & 0o777 : 0;
+    const mode = stat ? stat.mode & 0o7777 : 0;
     let node;
     if (!stat) {
       // Too deep to name, or gone. It cannot be described, but it is not clean.

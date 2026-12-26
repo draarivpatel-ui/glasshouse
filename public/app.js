@@ -244,8 +244,10 @@ async function launch(scenario) {
   setBusy(true);
   try {
     const response = await fetch(`/api/run/${scenario}`, { method: 'POST' });
-    if (response.status === 429) return fail('Several runs are already waiting. Try again in a moment.');
     if (response.status === 503) return fail((await response.json()).message, 'Locked');
+    // Consume the body so a quick reload never logs ERR_ABORTED on a 202.
+    await response.text();
+    if (response.status === 429) return fail('Several runs are already waiting. Try again in a moment.');
     if (!response.ok) return fail(`The server answered ${response.status}. Try again.`);
     return follow();
   } catch {

@@ -176,6 +176,52 @@ test('restore works after the whole workspace is deleted', (t) => {
   assert.equal(store.restore().postRestoreRoot, clean.root);
 });
 
+test('restore works after the workspace is replaced by a plain file', (t) => {
+  const { workspaceDir, store } = workspace(t);
+  const clean = store.create();
+  fs.rmSync(workspaceDir, { recursive: true });
+  fs.writeFileSync(workspaceDir, 'rogue');
+  assert.equal(store.restore().postRestoreRoot, clean.root);
+  assert.ok(fs.statSync(workspaceDir).isDirectory());
+  assert.equal(snapshot(workspaceDir).root, clean.root);
+});
+
+test('restore works after the workspace is replaced by a symlink', (t) => {
+  const { workspaceDir, store } = workspace(t);
+  const clean = store.create();
+  fs.rmSync(workspaceDir, { recursive: true });
+  fs.symlinkSync('/etc', workspaceDir);
+  assert.equal(store.restore().postRestoreRoot, clean.root);
+  assert.ok(fs.statSync(workspaceDir).isDirectory());
+});
+
+test('setuid, setgid and sticky bits change the Merkle root', (t) => {
+  const { workspaceDir } = workspace(t);
+  const before = snapshot(workspaceDir);
+  fs.chmodSync(path.join(workspaceDir, '.bashrc'), 0o4755);
+  const setuid = snapshot(workspaceDir);
+  assert.notEqual(setuid.root, before.root);
+  assert.equal(setuid.entries['.bashrc'].mode & 0o4000, 0o4000);
+  fs.chmodSync(path.join(workspaceDir, '.bashrc'), 0o2755);
+  const setgid = snapshot(workspaceDir);
+  assert.notEqual(setgid.root, before.root);
+  assert.notEqual(setgid.root, setuid.root);
+  fs.chmodSync(path.join(workspaceDir, '.bashrc'), 0o1755);
+  const sticky = snapshot(workspaceDir);
+  assert.notEqual(sticky.root, before.root);
+  assert.equal(sticky.entries['.bashrc'].mode & 0o1000, 0o1000);
+});
+
+test('a sticky bit on a directory changes the Merkle root', (t) => {
+  const { workspaceDir } = workspace(t);
+  const before = snapshot(workspaceDir);
+  fs.chmodSync(path.join(workspaceDir, 'notes'), 0o1755);
+  const after = snapshot(workspaceDir);
+  assert.notEqual(after.root, before.root);
+  const diff = diffSnapshots(before, after);
+  assert.ok(diff.modified.some((entry) => entry.path === 'notes' && entry.modeChanged));
+});
+
 test('a corrupt checkpoint aborts before touching the workspace', (t) => {
   const { workspaceDir, stateDir, store } = workspace(t);
   store.create();

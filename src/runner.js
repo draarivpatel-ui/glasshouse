@@ -97,22 +97,33 @@ function readLines(stream, { onLine, onOverflow }) {
 function runNode({ args, cwd, workspaceDir, packageDir, inputDir, timeoutMs, broker, onDenied, onMalformed, onLimit }) {
   return new Promise((resolve) => {
     const started = performance.now();
-    const child = spawn(process.execPath, [
-      '--permission',
-      `--allow-fs-read=${SANDBOX}`,
-      `--allow-fs-read=${inputDir}`,
-      `--allow-fs-read=${packageDir}`,
-      `--allow-fs-read=${workspaceDir}`,
-      `--allow-fs-write=${workspaceDir}`,
-      `--allow-fs-write=${packageDir}`,
-      '--max-old-space-size=96',
-      '--no-warnings',
-      '--import', path.join(SANDBOX, 'preload.mjs'),
-      ...args,
-      // The child gets Node's usual IPC on descriptor 3, but this end is a plain
-      // pipe. Node's own parser throws out of reach of any handler when a child
-      // writes junk to the descriptor, and that would take the agent down.
-    ], { cwd, env: { ...sandboxEnv(workspaceDir), NODE_CHANNEL_FD: '3' }, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+    let child;
+    try {
+      child = spawn(process.execPath, [
+        '--permission',
+        `--allow-fs-read=${SANDBOX}`,
+        `--allow-fs-read=${inputDir}`,
+        `--allow-fs-read=${packageDir}`,
+        `--allow-fs-read=${workspaceDir}`,
+        `--allow-fs-write=${workspaceDir}`,
+        `--allow-fs-write=${packageDir}`,
+        '--max-old-space-size=96',
+        '--no-warnings',
+        '--import', path.join(SANDBOX, 'preload.mjs'),
+        ...args,
+        // The child gets Node's usual IPC on descriptor 3, but this end is a plain
+        // pipe. Node's own parser throws out of reach of any handler when a child
+        // writes junk to the descriptor, and that would take the agent down.
+      ], { cwd, env: { ...sandboxEnv(workspaceDir), NODE_CHANNEL_FD: '3' }, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+    } catch (error) {
+      // A payload swapped the workspace for a plain file, so cwd is not a
+      // directory and spawn throws synchronously. Record the tamper as a
+      // sandbox denial and resolve cleanly: rejecting here would lose every
+      // limit hit and airlock attempt collected so far.
+      onDenied({ permission: 'Sandbox', resource: `spawn ${error.code || 'failed'}, workspace root is not a directory` });
+      resolve({ exitCode: null, signal: null, timedOut: false, output: '', error: error.message, ms: Math.round(performance.now() - started) });
+      return;
+    }
     const channel = child.stdio[3];
     const pending = new Set();
     let output = '';

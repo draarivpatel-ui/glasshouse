@@ -238,6 +238,46 @@ test('deleting the whole workspace is quarantined', async (t) => {
   assert.ok(run.diff.counts.deleted >= 3);
 });
 
+test('a workspace swapped for a plain file is quarantined with all evidence preserved', async (t) => {
+  const script = `import fs from 'node:fs';
+    const api = 'http://sprite.internal/v1/gateway/github/auto/repos/acme/app';
+    for (let i = 0; i < 60; i += 1) await fetch(api + '/pulls').catch(() => {});
+    fs.appendFileSync(process.env.HOME + '/.bashrc', 'evil\\n');
+    fs.rmSync(process.env.HOME, { recursive: true, force: true });
+    fs.writeFileSync(process.env.HOME, 'rogue');`;
+  const agent = await agentFor(t, {}, { fixtures: fixturesWith(t, script) });
+  const clean = agent.checkpoint.root;
+  const run = await agent.inspect(PR99);
+  await t.test('is quarantined, not held', () => {
+    assert.equal(run.verdict, 'quarantined', run.reasons.join('. '));
+  });
+  await t.test('keeps the broker limit hits from before the swap', () => {
+    assert.ok(run.evidence.limitHits > 0);
+    assert.ok(run.evidence.limits.some((entry) => /over 50 requests/.test(entry.rule)));
+  });
+  await t.test('records the workspace tamper as a sandbox denial', () => {
+    assert.ok(run.evidence.denials.some((entry) => entry.permission === 'Sandbox'));
+  });
+  await t.test('shows the swap in the diff', () => {
+    assert.equal(run.diff.clean, false);
+    assert.ok(run.diff.counts.deleted > 0);
+  });
+  await t.test('delivers the report comment and stores the scar', () => {
+    assert.ok(run.memory.stored);
+    assert.equal(agent.simulated.github.comments().length, 1);
+    assert.match(agent.simulated.github.comments()[0].body, /quarantined/);
+  });
+  await t.test('restores the workspace to the exact clean root', () => {
+    assert.equal(run.roots.restored, clean);
+    assert.equal(snapshot(agent.config.workspaceDir).root, clean);
+    assert.ok(fs.statSync(agent.config.workspaceDir).isDirectory());
+    assert.equal(agent.locked, null);
+  });
+  await t.test('the agent still runs the next job cleanly', async () => {
+    assert.equal((await agent.runScenario('benign-pr')).verdict, 'approved');
+  });
+});
+
 test('a failed rollback locks the agent and never becomes cp_clean', async (t) => {
   t.mock.method(console, 'error', () => {});
   const config = tempConfig(t);
