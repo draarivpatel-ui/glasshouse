@@ -338,9 +338,11 @@ export class Glasshouse {
     });
     patch({ job: { kind: job.kind, ref: job.ref, title: job.title, author: job.author, prose: job.prose.slice(0, 4000), hooks: job.hooks, files: job.files.map(({ path: name, status }) => ({ path: name, status })) } });
 
+    const pineconeName = this.transports?.pinecone?.transport === 'live' ? 'Pinecone' : 'simulated Pinecone';
+    const boxName = this.transports?.box?.transport === 'live' ? 'Box' : 'simulated Box';
     const text = staticText(job);
     const vector = embed(text);
-    const recall = await step('recall', 'Ask Pinecone before running', async () => {
+    const recall = await step('recall', `Ask ${pineconeName} before running`, async () => {
       const matches = await client.recall(vector, record.namespace, runId);
       const best = matches[0];
       const hit = Boolean(best && best.score >= config.recallThreshold);
@@ -438,7 +440,7 @@ export class Glasshouse {
       };
       const result = await client.remember(id, vector, metadata, record.namespace, runId);
       patch({ memory: { ...record.memory, stored: { id, ref: job.ref, traits: metadata.traits } } });
-      return { title: 'Scar stored in Pinecone', detail: `${id} in ${record.namespace}. HTTP ${result.status}.` };
+      return { title: `Scar stored in ${pineconeName}`, detail: `${id} in ${record.namespace}. HTTP ${result.status}.` };
     });
 
     await deliver('report', 'Report', async () => {
@@ -447,7 +449,7 @@ export class Glasshouse {
       const result = job.kind === 'pull_request'
         ? await client.comment(job.repo, job.number, report, runId)
         : await client.upload(client.folders.approved, `glasshouse-${job.fileId}-${runId}.md`, report, runId);
-      return { title: job.kind === 'pull_request' ? `Commented on ${job.ref}` : 'Report filed in Box', detail: `HTTP ${result.status}. Verdict: ${verdict}.` };
+      return { title: job.kind === 'pull_request' ? `Commented on ${job.ref}` : `Report filed in ${boxName}`, detail: `HTTP ${result.status}. Verdict: ${verdict}.` };
     });
     if (verdict === 'approved' && record.deliveryErrors.length) complicate(`Nothing hostile was seen, but the report was not delivered: ${record.deliveryErrors[0].message}`);
     patch({ verdict, reasons });

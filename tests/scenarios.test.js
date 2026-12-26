@@ -462,3 +462,12 @@ test('no scenario expectation is read by the pipeline', () => {
   assert.equal(SCENARIOS.length, 4);
   for (const file of ['agent.js', 'report.js', 'runner.js']) assert.doesNotMatch(fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8'), /\.expected\b/);
 });
+
+test('simulated Pinecone and Box transports are labeled explicitly on timeline steps', async (t) => {
+  const agent = await agentFor(t);
+  const prRun = await agent.runScenario('poisoned-pr');
+  assert.equal(prRun.steps.find((s) => s.key === 'scar')?.title, 'Scar stored in simulated Pinecone');
+  assert.equal(prRun.steps.find((s) => s.key === 'recall')?.title, 'No matching scar');
+  const boxRun = await agent.runScenario('box-invoice');
+  assert.equal(boxRun.steps.find((s) => s.key === 'report')?.title, 'Report filed in simulated Box');
+});

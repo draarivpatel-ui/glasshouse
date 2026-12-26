@@ -32,9 +32,12 @@ Glasshouse can reach GitHub through either of two Sprites Connectors:
 
 Discovery tries the direct find first, then falls back to the Custom API scan.
 The flight deck labels each connector honestly as `live (github)`,
-`live (custom_api)` or `simulated`. No credential ever enters the Sprite: the
-connector gateway adds it upstream, and the Glasshouse client has no field that
-could hold one.
+`live (custom_api)` or `simulated`, and each pipeline step labels simulated
+backends explicitly (for example, `Scar stored in simulated Pinecone` and
+`Report filed in simulated Box` on the live demo where GitHub is
+`live (custom_api)` while Box and Pinecone run simulated). No credential ever
+enters the Sprite: the connector gateway adds it upstream, and the Glasshouse
+client has no field that could hold one.
 
 ## Live demo availability
 
