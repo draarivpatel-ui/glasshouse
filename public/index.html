@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0e12">
+  <meta name="description" content="Glasshouse runs untrusted pull requests and documents behind glass, rolls its disk back, and remembers the attack.">
+  <title>Glasshouse</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body data-state="idle">
+  <header class="deck-head">
+    <h1>Glasshouse</h1>
+    <dl class="telemetry" id="telemetry">
+      <div><dt>Secrets on disk:</dt><dd id="secrets">0</dd></div>
+      <div><dt>Checkpoint:</dt><dd id="checkpoint">cp_clean</dd></div>
+      <div class="wide"><dt>Root:</dt><dd id="root">pending</dd></div>
+      <div class="wide"><dt>Connectors:</dt><dd id="transport">pending</dd></div>
+    </dl>
+  </header>
+
+  <main class="deck">
+    <nav class="jobs" id="jobs" aria-label="Jobs">
+      <button type="button" class="job primary" data-scenario="poisoned-pr"><span>Run Poisoned PR #42</span><small>Install script, hidden instruction</small></button>
+      <button type="button" class="job" data-scenario="box-invoice"><span>Run Box invoice</span><small>Document that gives orders</small></button>
+      <button type="button" class="job" data-scenario="repeat-attack"><span>Run Repeat attack</span><small>PR #42 reworked, after the wipe</small></button>
+      <button type="button" class="job" data-scenario="benign-pr"><span>Run Benign PR #43</span><small>Docs change with a real script</small></button>
+    </nav>
+
+    <section class="verdict" id="verdict-panel" aria-live="polite" aria-atomic="true">
+      <p class="verdict-word" id="verdict">Starting</p>
+      <p class="verdict-why" id="reasons">Opening the first job.</p>
+    </section>
+
+    <section class="panel timeline" aria-labelledby="timeline-title">
+      <div class="panel-head">
+        <h2 id="timeline-title">Timeline</h2>
+        <span class="aside" id="run-meta"></span>
+        <button type="button" class="toggle" id="details-toggle" aria-expanded="false" aria-controls="steps">Details</button>
+      </div>
+      <ol id="steps"></ol>
+    </section>
+
+    <section class="panel airlock" aria-labelledby="airlock-title">
+      <div class="panel-head">
+        <h2 id="airlock-title">Connector airlock</h2>
+        <span class="aside" id="airlock-count"></span>
+      </div>
+      <ol id="airlock" tabindex="0" aria-label="Connector calls"></ol>
+    </section>
+
+    <section class="panel merkle" aria-labelledby="merkle-title">
+      <div class="panel-head">
+        <h2 id="merkle-title">Filesystem root</h2>
+        <span class="aside" id="root-match"></span>
+      </div>
+      <div class="roots" id="roots"></div>
+      <details class="drawer" id="diff-drawer">
+        <summary id="diff-summary">No changes yet</summary>
+        <div class="diff" id="diff" tabindex="0" role="region" aria-label="File changes"></div>
+      </details>
+    </section>
+
+    <section class="panel memory" aria-labelledby="memory-title">
+      <div class="panel-head">
+        <h2 id="memory-title">Pinecone memory</h2>
+        <span class="aside" id="namespace"></span>
+      </div>
+      <div id="memory"></div>
+    </section>
+
+    <section class="panel arrived" aria-labelledby="arrived-title">
+      <div class="panel-head">
+        <h2 id="arrived-title">What arrived</h2>
+      </div>
+      <div id="arrived" tabindex="0" role="region" aria-label="Untrusted submission"></div>
+    </section>
+  </main>
+  <noscript>Glasshouse needs JavaScript to show live runs. The same jobs run from the command line with npm run agent.</noscript>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
