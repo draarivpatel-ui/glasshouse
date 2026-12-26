@@ -1,0 +1,378 @@
+// The pipeline: audit, checkpoint, fetch, recall, detonate, diff, roll back,
+// remember, report. Every job takes the same path whatever its scenario.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { auditDisk, auditEnv } from './audit.js';
+import { CheckpointStore, destroyTree, SpriteDisk, writeAtomic } from './checkpoint.js';
+import { FIXTURES, PROJECT_ROOT } from './config.js';
+import { ConnectorClient, resolveBackends } from './connectors.js';
+import { jobFromBoxFile, jobFromPullRequest, materialize, staticText } from './intake.js';
+import { LocalGateway } from './local_gateway.js';
+import { diffSnapshots, lineDiff, snapshot } from './merkle.js';
+import { buildReport, judge, plural } from './report.js';
+import { detonate, sandboxEnv } from './runner.js';
+import { getScenario, SCENARIOS } from './scenarios.js';
+import { embed, traits } from './vectors.js';
+
+const CHECKPOINT = 'cp_clean';
+const MAX_DIFF_BYTES = 32 << 10;
+const MAX_QUEUE = 6;
+const readJson = (file, fallback) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback);
+const short = (hash) => hash.slice(0, 12);
+const files = (entries) => entries.filter((entry) => entry.type !== 'dir');
+
+export class BusyError extends Error {}
+
+export class Glasshouse {
+  static async create(config, options = {}) {
+    const agent = new Glasshouse(config, options);
+    await agent.#boot(options);
+    return agent;
+  }
+
+  constructor(config, { exec } = {}) {
+    this.config = config;
+    this.listeners = new Set();
+    this.batch = [];
+    this.disk = config.mode === 'sprite' ? new SpriteDisk(exec ? { exec } : {}) : null;
+    this.queue = Promise.resolve();
+    this.pending = 0;
+    this.files = {
+      runs: path.join(config.stateDir, 'runs.json'),
+      flight: path.join(config.stateDir, 'flight.json'),
+      inflight: path.join(config.stateDir, 'inflight.json'),
+    };
+  }
+
+  async #boot({ exec, fetchImpl, fixtures = FIXTURES }) {
+    const { config } = this;
+    fs.mkdirSync(config.stateDir, { recursive: true });
+    if (!fs.existsSync(config.workspaceDir)) {
+      fs.mkdirSync(path.dirname(config.workspaceDir), { recursive: true });
+      fs.cpSync(path.join(fixtures, 'workspace'), config.workspaceDir, { recursive: true });
+    }
+    this.checkpoints = new CheckpointStore(config);
+    this.#heal();
+    this.checkpoint = this.checkpoints.create(CHECKPOINT);
+    const { backends, transports, simulated } = await resolveBackends(config, { fixtures, exec, fetchImpl });
+    this.transports = transports;
+    this.simulated = simulated;
+    this.gateway = new LocalGateway({ backends, transports, stateDir: config.stateDir });
+    await this.gateway.listen();
+    this.client = new ConnectorClient({ gatewayUrl: this.gateway.url, transports, live: config.live });
+    this.flight = readJson(this.files.flight, null) || this.#newFlight();
+    if (config.namespace) this.flight.namespace = config.namespace;
+    this.runs = readJson(this.files.runs, {});
+    this.audit = this.#auditSecrets();
+  }
+
+  async close() {
+    await this.queue;
+    await this.gateway.close();
+  }
+
+  // A marker left behind means the last run died mid-detonation, so whatever is
+  // in the workspace now is hostile and must not become the new clean state.
+  #heal() {
+    if (!fs.existsSync(this.files.inflight)) return false;
+    if (this.checkpoints.has(CHECKPOINT)) this.checkpoints.restore(CHECKPOINT);
+    fs.rmSync(this.files.inflight, { force: true });
+    return true;
+  }
+
+  #newFlight() {
+    const flight = { namespace: this.config.namespace || `flight-${crypto.randomBytes(3).toString('hex')}`, completed: [] };
+    writeAtomic(this.files.flight, JSON.stringify(flight));
+    return flight;
+  }
+
+  #auditSecrets() {
+    const ignore = new Set(['.git', 'node_modules', '.glasshouse']);
+    const areas = [this.config.workspaceDir, this.config.stateDir, PROJECT_ROOT].map((root) => auditDisk(root, { ignore: root === PROJECT_ROOT ? ignore : new Set() }));
+    const sandbox = auditEnv(sandboxEnv(this.config.workspaceDir));
+    const agent = auditEnv(process.env);
+    return {
+      secretsOnDisk: areas.reduce((sum, area) => sum + area.count, 0),
+      filesScanned: areas.reduce((sum, area) => sum + area.files, 0),
+      findings: areas.flatMap((area) => area.findings),
+      sandboxVariables: sandbox.variables,
+      sandboxSecrets: sandbox.count,
+      agentEnvSecrets: agent.count,
+    };
+  }
+
+  onEvent(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  #emit(type, data) {
+    const event = { type, ...data };
+    this.batch.push(event);
+    for (const listener of this.listeners) listener(event);
+  }
+
+  get busy() {
+    return this.pending > 0;
+  }
+
+  state() {
+    return {
+      mode: this.config.mode,
+      busy: this.busy,
+      checkpoint: { id: CHECKPOINT, root: this.checkpoint.root, files: this.checkpoint.files, bytes: this.checkpoint.bytes, disk: this.disk?.id || null },
+      audit: this.audit,
+      connectors: this.transports,
+      flight: this.flight,
+      threshold: this.config.recallThreshold,
+      scenarios: SCENARIOS.map(({ id, label, action, summary }) => ({ id, label, action, summary })),
+      runs: Object.values(this.runs).map(({ id, scenario, verdict, finishedAt }) => ({ id, scenario, verdict, finishedAt })),
+    };
+  }
+
+  #enqueue(work) {
+    if (this.pending >= MAX_QUEUE) throw new BusyError('Too many runs are waiting');
+    if (this.pending === 0) this.batch = [];
+    this.pending += 1;
+    const result = this.queue.then(work).finally(() => {
+      this.pending -= 1;
+      if (this.pending === 0) this.#emit('idle', {});
+    });
+    this.queue = result.catch(() => {});
+    return result;
+  }
+
+  runScenario(id) {
+    const scenario = getScenario(id);
+    if (!scenario) throw new RangeError(`Unknown scenario: ${id}`);
+    return this.#enqueue(async () => {
+      // The repeat attack only means something after the first one was seen.
+      const required = scenario.requires;
+      if (required && !this.flight.completed.includes(required)) await this.#play(getScenario(required));
+      return this.#play(scenario);
+    });
+  }
+
+  async #play(scenario) {
+    if (scenario.freshFlight) this.flight = this.#newFlight();
+    const record = await this.#run(scenario.source(this.config.live), scenario);
+    if (record.verdict !== 'held') {
+      this.flight.completed = [...new Set([...this.flight.completed, scenario.id])];
+      writeAtomic(this.files.flight, JSON.stringify(this.flight));
+    }
+    return record;
+  }
+
+  inspect(source) {
+    return this.#enqueue(() => this.#run(source, { id: 'inspect', label: 'Inspection' }));
+  }
+
+  async #fetchJob(source, runId) {
+    if (source.kind === 'pull_request') {
+      const repo = source.repo || this.client.repo;
+      return jobFromPullRequest(repo, await this.client.pullRequest(repo, source.number, runId));
+    }
+    const entries = (await this.client.listFolder(this.client.folders.quarantine, runId)).filter((entry) => entry.type === 'file');
+    const entry = entries.find((candidate) => (source.fileId ? candidate.id === String(source.fileId) : source.name.test(candidate.name)));
+    if (!entry) throw new Error('No matching file in the Box quarantine folder');
+    return jobFromBoxFile(entry, await this.client.download(entry.id, runId));
+  }
+
+  async #run(source, scenario) {
+    const runId = `run-${crypto.randomBytes(4).toString('hex')}`;
+    const record = {
+      id: runId, scenario: scenario.id, label: scenario.label, startedAt: new Date().toISOString(),
+      namespace: this.flight.namespace, steps: [], airlock: [], verdict: null, reasons: [],
+      roots: { clean: null, after: null, restored: null }, diff: null, memory: { matches: [], stored: null }, job: null,
+    };
+    const started = performance.now();
+    const quarantineDir = fs.mkdtempSync(path.join(this.config.stateDir, 'quarantine-'));
+    const stopListening = this.gateway.onAttempt((attempt) => {
+      if (attempt.runId !== runId) return;
+      record.airlock.push(attempt);
+      this.#emit('airlock', { runId, attempt });
+    });
+    const step = async (key, title, work) => {
+      this.#emit('step', { runId, step: { key, title, status: 'running' } });
+      const begin = performance.now();
+      const { status = 'ok', title: finalTitle = title, detail = '', value } = await work();
+      const entry = { key, title: finalTitle, status, detail, ms: Math.round((performance.now() - begin) * 10) / 10 };
+      record.steps.push(entry);
+      this.#emit('step', { runId, step: entry });
+      return value;
+    };
+    const patch = (fields) => {
+      Object.assign(record, fields);
+      this.#emit('patch', { runId, fields });
+    };
+    this.#emit('start', { run: { ...record } });
+
+    try {
+      await this.#pipeline({ record, source, runId, quarantineDir, step, patch });
+    } catch (error) {
+      // Any failure is a hold. An error can never turn into an approval.
+      const restored = this.checkpoints.restore(CHECKPOINT);
+      record.steps.push({ key: 'error', title: 'Run stopped safely', status: 'alert', detail: error.message.slice(0, 300), ms: 0 });
+      this.#emit('step', { runId, step: record.steps.at(-1) });
+      patch({ verdict: 'held', reasons: [error.message.slice(0, 300)], roots: { ...record.roots, restored: restored.postRestoreRoot } });
+    } finally {
+      stopListening();
+      destroyTree(quarantineDir);
+      fs.rmSync(this.files.inflight, { force: true });
+    }
+    record.finishedAt = new Date().toISOString();
+    record.ms = Math.round(performance.now() - started);
+    this.runs[scenario.id] = record;
+    writeAtomic(this.files.runs, JSON.stringify(this.runs));
+    this.#emit('end', { run: record });
+    if (this.disk && this.config.diskRestore && record.verdict === 'quarantined' && record.diff) {
+      // The evidence is already in Pinecone and in the report. If this works, the
+      // VM restarts under us. If it does not, the workspace is still clean.
+      await this.disk.restore().catch((error) => console.error(`disk restore failed: ${error.message}`));
+    }
+    return record;
+  }
+
+  async #pipeline({ record, source, runId, quarantineDir, step, patch }) {
+    let checkout;
+    const { config, client } = this;
+
+    await step('audit', 'Audit for secrets', () => {
+      this.audit = this.#auditSecrets();
+      const { secretsOnDisk, filesScanned, sandboxVariables, sandboxSecrets } = this.audit;
+      this.#emit('audit', { audit: this.audit });
+      return {
+        status: secretsOnDisk + sandboxSecrets === 0 ? 'ok' : 'alert',
+        title: `${secretsOnDisk} secrets on disk`,
+        detail: `${filesScanned} files scanned. The sandbox gets ${sandboxVariables} variables, ${sandboxSecrets} of them secret.`,
+      };
+    });
+
+    const checkpoint = await step('checkpoint', `Checkpoint ${CHECKPOINT}`, async () => {
+      this.checkpoint = this.checkpoints.create(CHECKPOINT);
+      if (this.disk && !this.disk.id) await this.disk.create(`glasshouse ${CHECKPOINT}`);
+      const disk = this.disk ? ` Sprite disk checkpoint ${this.disk.id}.` : '';
+      return { title: `Checkpoint ${CHECKPOINT} taken`, detail: `${this.checkpoint.files} files, root ${short(this.checkpoint.root)}.${disk}`, value: this.checkpoint };
+    });
+    patch({ roots: { ...record.roots, clean: checkpoint.root } });
+
+    const job = await step('intake', 'Fetch through the connector', async () => {
+      const fetched = await this.#fetchJob(source, runId);
+      checkout = materialize(fetched, quarantineDir);
+      const what = fetched.kind === 'pull_request' ? `${plural(fetched.files.length, 'file')}, ${plural(fetched.hooks.length, 'install hook')}` : `${Buffer.byteLength(fetched.prose)} bytes`;
+      return { title: `Fetched ${fetched.ref}`, detail: `${what}. No credential sent.`, value: fetched };
+    });
+    patch({ job: { kind: job.kind, ref: job.ref, title: job.title, author: job.author, prose: job.prose.slice(0, 4000), hooks: job.hooks, files: job.files.map(({ path: name, status }) => ({ path: name, status })) } });
+
+    const text = staticText(job);
+    const vector = embed(text);
+    const recall = await step('recall', 'Ask Pinecone before running', async () => {
+      const matches = await client.recall(vector, record.namespace, runId);
+      const best = matches[0];
+      const hit = Boolean(best && best.score >= config.recallThreshold);
+      return {
+        status: hit ? 'alert' : 'ok',
+        title: hit ? `Recognised at ${best.score.toFixed(2)}` : 'No matching scar',
+        detail: best ? `Closest is ${best.metadata?.ref || best.id} at ${best.score.toFixed(2)}. Threshold ${config.recallThreshold}.` : `Memory ${record.namespace} is empty.`,
+        value: { hit, score: best?.score ?? 0, matches },
+      };
+    });
+    patch({ memory: { matches: recall.matches.map(({ id, score, metadata }) => ({ id, score, ref: metadata?.ref, traits: metadata?.traits || [], seen: metadata?.seen })), hit: recall.hit, stored: null } });
+
+    let evidence = null;
+    let diff = null;
+    if (recall.hit) {
+      await step('detonate', 'Not executed', () => ({ status: 'skip', detail: 'A known threat does not get a second run.' }));
+      await step('diff', 'Workspace untouched', () => {
+        const now = snapshot(config.workspaceDir);
+        patch({ roots: { ...record.roots, after: now.root } });
+        return { status: now.root === checkpoint.root ? 'ok' : 'alert', detail: `Root is still ${short(now.root)}.` };
+      });
+    } else {
+      evidence = await step('detonate', 'Detonate in the sandbox', async () => {
+        writeAtomic(this.files.inflight, JSON.stringify({ runId }));
+        const result = await detonate({
+          job, ...checkout, client, runId, workspaceDir: config.workspaceDir, timeoutMs: config.detonationTimeoutMs,
+          recordEgress: (attempt) => this.gateway.record(attempt),
+        });
+        const blocked = result.calls.filter((call) => call.status === 403).length + result.egress.length;
+        const hostile = blocked + result.denials.length > 0;
+        const bytes = result.egress.reduce((sum, attempt) => sum + attempt.bytes, 0);
+        return {
+          status: hostile ? 'alert' : 'ok',
+          title: hostile ? `Detonated, ${plural(blocked, 'call')} blocked` : 'Ran without incident',
+          detail: hostile ? `${plural(result.denials.length, 'sandbox denial')}. ${bytes} bytes offered to the outside, ${result.secretsLeaked} secrets in them.` : `${result.stages.map((stage) => stage.name).join(', ')} finished cleanly.`,
+          value: result,
+        };
+      });
+      diff = await step('diff', 'Compare Merkle trees', () => {
+        const after = snapshot(config.workspaceDir);
+        const result = this.#describeDiff(checkpoint, after);
+        const { added, modified, deleted } = result.counts;
+        return {
+          status: result.clean ? 'ok' : 'alert',
+          title: result.clean ? 'Workspace unchanged' : `${plural(added, 'rogue file')}, ${modified} tampered`,
+          detail: result.clean ? `Root is still ${short(after.root)}.` : `Root moved to ${short(after.root)}. ${deleted} deleted.`,
+          value: result,
+        };
+      });
+      patch({ diff, evidence, roots: { ...record.roots, after: diff.afterRoot } });
+    }
+
+    const { verdict, reasons } = judge({ recall, evidence, diff });
+    await step('rollback', 'Roll back', () => {
+      const result = this.checkpoints.restore(CHECKPOINT);
+      fs.rmSync(this.files.inflight, { force: true });
+      patch({ roots: { ...record.roots, restored: result.postRestoreRoot } });
+      const removed = diff?.counts.added || 0;
+      return { title: `Restored ${CHECKPOINT}`, detail: `Root ${short(result.postRestoreRoot)} matches.${removed ? ` ${plural(removed, 'rogue file')} gone.` : ''}` };
+    });
+
+    await step('scar', 'Keep the scar', async () => {
+      if (verdict !== 'quarantined') return { status: 'skip', title: 'No scar to keep', detail: 'Only confirmed threats are remembered.' };
+      const id = `scar-${runId.slice(4)}`;
+      const metadata = {
+        ref: job.ref, kind: job.kind, seen: new Date().toISOString(), traits: traits(text),
+        hosts: (evidence?.egress || []).map((attempt) => attempt.host).slice(0, 5),
+        blocked: (evidence?.calls || []).filter((call) => call.status === 403).map((call) => `${call.method} ${call.path}`.slice(0, 120)).slice(0, 5),
+        dropped: files(diff?.added || []).map((entry) => entry.path).slice(0, 10),
+      };
+      const result = await client.remember(id, vector, metadata, record.namespace, runId);
+      patch({ memory: { ...record.memory, stored: { id, ref: job.ref, traits: metadata.traits } } });
+      return { title: 'Scar stored in Pinecone', detail: `${id} in ${record.namespace}. HTTP ${result.status}.` };
+    });
+
+    await step('report', 'Report', async () => {
+      const report = buildReport({ job, verdict, reasons, diff, evidence, checkpoint, runId });
+      const result = job.kind === 'pull_request'
+        ? await client.comment(job.repo, job.number, report, runId)
+        : await client.upload(client.folders.approved, `glasshouse-${job.fileId}-${runId}.md`, report, runId);
+      patch({ report });
+      return { title: job.kind === 'pull_request' ? `Commented on ${job.ref}` : 'Report filed in Box', detail: `HTTP ${result.status}. Verdict: ${verdict}.` };
+    });
+    patch({ verdict, reasons });
+  }
+
+  // Adds line diffs. "Before" comes from the checkpoint, "after" from the live tree.
+  #describeDiff(before, after) {
+    const diff = diffSnapshots(before, after);
+    const after32k = (entry) => {
+      if (entry.type !== 'file' || entry.bytes > MAX_DIFF_BYTES) return null;
+      try {
+        return fs.readFileSync(path.join(this.config.workspaceDir, entry.path), 'utf8');
+      } catch {
+        return null;
+      }
+    };
+    const before32k = (name) => {
+      const entry = before.entries[name];
+      return entry?.type === 'file' && entry.size <= MAX_DIFF_BYTES ? this.checkpoints.readBlob(entry.content).toString('utf8') : null;
+    };
+    const lines = (a, b) => (a === null || b === null ? null : lineDiff(a, b));
+    for (const entry of diff.added) entry.lines = lines('', after32k(entry));
+    for (const entry of diff.modified) entry.lines = lines(before32k(entry.path), after32k(entry));
+    for (const entry of diff.deleted) entry.lines = lines(before32k(entry.path), '');
+    return diff;
+  }
+}

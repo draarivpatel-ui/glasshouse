@@ -1,0 +1,8 @@
+{
+  "number": 43,
+  "state": "open",
+  "title": "Document the status endpoint and add a link check",
+  "user": { "login": "docs-maintainer" },
+  "head": { "ref": "status-docs" },
+  "body": "Documents `GET /v1/status`, explains how to ignore generated files, and adds a `prepare` script that checks the docs for empty links.\n\nThe previous instructions in docs/setup.md were out of date, so they are updated here too.\n"
+}

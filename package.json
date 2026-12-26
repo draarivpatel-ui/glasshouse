@@ -1,0 +1,16 @@
+{
+  "name": "glasshouse",
+  "version": "1.0.0",
+  "description": "A self-quarantining personal agent for Fly.io Sprites 2 and Sprites Connectors.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": ">=25" },
+  "bin": { "glasshouse": "src/cli.js" },
+  "scripts": {
+    "start": "node src/server.js",
+    "agent": "node src/cli.js",
+    "test": "node --test \"tests/*.test.js\"",
+    "check": "node scripts/check.mjs"
+  }
+}
