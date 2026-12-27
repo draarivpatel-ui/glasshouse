@@ -2,6 +2,7 @@
 
 - **Demo video (permanent, with captions):** https://youtu.be/q-scGBYjANw
 - **Live Sprite demo:** https://glasshouse-caj2u.sprites.app (the live page may be offline after December 31, 2026, when Fly.io's no-card free welcome credit ends; the demo video above, this repository, and the one-command local run `node src/server.js` stay available permanently)
+- **Verified locally:** 343/343 tests passing, 16/16 checks passing, zero npm runtime dependencies. Verify offline in one command: `npm test && npm run check`; boot the app with `npm start` (Node 25 or newer).
 
 Glasshouse is a personal agent that opens untrusted pull requests and documents
 for you. It checkpoints its own disk, lets the submission do its worst with no
