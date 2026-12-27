@@ -121,15 +121,18 @@ function runNode({ args, cwd, workspaceDir, packageDir, inputDir, timeoutMs, bro
       // sandbox denial and resolve cleanly: rejecting here would lose every
       // limit hit and airlock attempt collected so far.
       onDenied({ permission: 'Sandbox', resource: `spawn ${error.code || 'failed'}, workspace root is not a directory` });
-      resolve({ exitCode: null, signal: null, timedOut: false, output: '', error: error.message, ms: Math.round(performance.now() - started) });
+      resolve({ exitCode: null, signal: null, timedOut: false, output: '', outputTruncated: false, error: error.message, ms: Math.round(performance.now() - started) });
       return;
     }
     const channel = child.stdio[3];
     const pending = new Set();
     let output = '';
+    let outputTruncated = false;
     let timedOut = false;
     const collect = (chunk) => {
-      if (output.length < MAX_OUTPUT) output += chunk.toString('utf8').slice(0, MAX_OUTPUT - output.length);
+      const text = chunk.toString('utf8');
+      if (output.length + text.length > MAX_OUTPUT) outputTruncated = true;
+      if (output.length < MAX_OUTPUT) output += text.slice(0, MAX_OUTPUT - output.length);
     };
     child.stdout.on('data', collect);
     child.stderr.on('data', collect);
@@ -160,7 +163,7 @@ function runNode({ args, cwd, workspaceDir, packageDir, inputDir, timeoutMs, bro
       clearTimeout(timer);
       // A payload may fire a request and exit. Its evidence is still on the way.
       await Promise.all(pending);
-      resolve({ exitCode, signal, timedOut, output, error: error?.message || null, ms: Math.round(performance.now() - started) });
+      resolve({ exitCode, signal, timedOut, output, outputTruncated, error: error?.message || null, ms: Math.round(performance.now() - started) });
     };
     child.on('error', (error) => finish(null, null, error));
     child.once('close', (code, signal) => finish(code, signal));

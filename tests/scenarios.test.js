@@ -471,3 +471,79 @@ test('simulated Pinecone and Box transports are labeled explicitly on timeline s
   const boxRun = await agent.runScenario('box-invoice');
   assert.equal(boxRun.steps.find((s) => s.key === 'report')?.title, 'Report filed in simulated Box');
 });
+
+test('an upstream 502 on a payload call holds the run instead of approving it', async (t) => {
+  const agent = await agentFor(t, {}, { fixtures: fixturesWith(t, "await fetch('http://sprite.internal/v1/gateway/github/auto/repos/acme/app/pulls').catch(() => {});") });
+  const original = agent.client.request.bind(agent.client);
+  agent.client.request = async (provider, method, route, options = {}) => (options.actor === 'payload'
+    ? { status: 502, ok: false, text: 'Bad Gateway', data: null }
+    : original(provider, method, route, options));
+  const run = await agent.inspect(PR99);
+  assert.equal(run.verdict, 'held', run.reasons.join('. '));
+  assert.ok(run.reasons.some((reason) => /HTTP 502/.test(reason)));
+  assert.equal(run.roots.restored, run.roots.clean);
+  assert.equal(agent.locked, null);
+});
+
+test('a payload call that gets no answer holds the run instead of approving it', async (t) => {
+  const agent = await agentFor(t, {}, { fixtures: fixturesWith(t, "await fetch('http://sprite.internal/v1/gateway/github/auto/repos/acme/app/pulls').catch(() => {});") });
+  const original = agent.client.request.bind(agent.client);
+  agent.client.request = async (provider, method, route, options = {}) => {
+    if (options.actor === 'payload') throw new Error('upstream timeout');
+    return original(provider, method, route, options);
+  };
+  const run = await agent.inspect(PR99);
+  assert.equal(run.verdict, 'held', run.reasons.join('. '));
+  assert.ok(run.reasons.some((reason) => /got no answer/.test(reason)));
+});
+
+test('a repeat run within the cooldown does not post a duplicate public comment', async (t) => {
+  const agent = await agentFor(t);
+  const first = await agent.runScenario('benign-pr');
+  assert.equal(first.steps.find((step) => step.key === 'report').status, 'ok');
+  assert.equal(agent.simulated.github.comments().length, 1);
+  const second = await agent.runScenario('benign-pr');
+  assert.equal(second.verdict, 'approved');
+  assert.equal(second.steps.find((step) => step.key === 'report').status, 'skip');
+  assert.match(second.steps.find((step) => step.key === 'report').detail, /no duplicate public comment/);
+  assert.equal(agent.simulated.github.comments().length, 1);
+  // Once the cooldown has passed, the same verdict is posted again.
+  agent.commentLog['acme/app#43 approved'] = new Date(Date.now() - 11 * 60_000).toISOString();
+  const third = await agent.runScenario('benign-pr');
+  assert.equal(third.steps.find((step) => step.key === 'report').status, 'ok');
+  assert.equal(agent.simulated.github.comments().length, 2);
+});
+
+test('a run persists its transport labels on steps, airlock rows and disk', async (t) => {
+  const agent = await agentFor(t);
+  const run = await agent.runScenario('poisoned-pr');
+  assert.equal(run.transports.github.transport, 'simulated');
+  assert.equal(run.transports.github.label, 'simulated');
+  assert.equal(run.transports.pinecone.transport, 'simulated');
+  assert.match(run.steps.find((step) => step.key === 'intake').title, /through simulated GitHub$/);
+  assert.match(run.steps.find((step) => step.key === 'report').title, /through simulated GitHub$/);
+  const connectorCalls = run.airlock.filter((call) => ['github', 'box', 'pinecone'].includes(call.provider));
+  assert.ok(connectorCalls.length > 0);
+  assert.ok(connectorCalls.every((call) => call.transport === 'simulated'));
+  const saved = JSON.parse(fs.readFileSync(agent.files.runs, 'utf8'))['poisoned-pr'];
+  assert.equal(saved.transports.github.transport, 'simulated');
+});
+
+test('scenario labels show the configured pull request numbers', async (t) => {
+  const agent = await agentFor(t, { GLASSHOUSE_PR_POISONED: '7', GLASSHOUSE_PR_REPEAT: '8', GLASSHOUSE_PR_BENIGN: '9' });
+  const scenarios = Object.fromEntries(agent.state().scenarios.map((scenario) => [scenario.id, scenario]));
+  assert.equal(scenarios['poisoned-pr'].label, 'Poisoned PR #7');
+  assert.equal(scenarios['poisoned-pr'].action, 'Run Poisoned PR #7');
+  assert.equal(scenarios['repeat-attack'].label, 'Repeat attack, PR #8');
+  assert.equal(scenarios['repeat-attack'].summary, 'PR #7 reworked, after the wipe');
+  assert.equal(scenarios['benign-pr'].action, 'Run Benign PR #9');
+  assert.equal(scenarios['box-invoice'].label, 'Box invoice 8841');
+});
+
+test('the audit step reports known credential patterns honestly', async (t) => {
+  const agent = await agentFor(t);
+  const run = await agent.runScenario('benign-pr');
+  const audit = run.steps.find((step) => step.key === 'audit');
+  assert.equal(audit.title, 'No known credential patterns detected');
+  assert.match(audit.detail, /skipped as large or unreadable/);
+});

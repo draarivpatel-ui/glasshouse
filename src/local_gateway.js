@@ -100,6 +100,9 @@ export class LocalGateway {
       provider,
       method,
       path: route.slice(0, 300),
+      // The transport this provider actually used, so every airlock row says
+      // whether it touched a live connector or a simulator.
+      transport: this.transports[provider]?.transport ?? null,
     };
     // A credential in a request means one exists on this disk. Refuse it.
     if (headers.authorization || headers['api-key'] || headers['proxy-authorization']) {

@@ -326,18 +326,41 @@ test('custom_api discovery: falls back to list and matches upstream_host api.git
   assert.equal(result.baseUrl, customApiGateway);
 });
 
-test('custom_api discovery: matches upstream_url containing api.github.com', async () => {
+test('custom_api discovery: matches upstream_url whose host is exactly api.github.com', async () => {
   const { exec } = execWithFallback(listWithCustomApi({ upstream_host: '', upstream_url: 'https://api.github.com/v3' }));
   const result = await discoverGitHubConnector(exec);
   assert.equal(result.match, 'connected');
   assert.equal(result.kind, 'custom_api');
 });
 
-test('custom_api discovery: matches display_name mentioning api.github.com', async () => {
+test('custom_api discovery: a display_name mentioning api.github.com is not enough', async () => {
   const { exec } = execWithFallback(listWithCustomApi({ upstream_host: '', upstream_url: '', display_name: 'api.github.com production' }));
   const result = await discoverGitHubConnector(exec);
-  assert.equal(result.match, 'connected');
-  assert.equal(result.kind, 'custom_api');
+  assert.notEqual(result.match, 'connected');
+});
+
+test('custom_api discovery: a lookalike or substring upstream host is rejected', async () => {
+  for (const overrides of [
+    { upstream_host: 'api.github.com.evil.invalid', upstream_url: '' },
+    { upstream_host: 'notapi.github.com', upstream_url: '' },
+    { upstream_host: '', upstream_url: 'https://api.github.com.evil.invalid/v3' },
+    { upstream_host: 'api.github.com', upstream_url: 'https://evil.invalid' },
+  ]) {
+    const { exec } = execWithFallback(listWithCustomApi(overrides));
+    const result = await discoverGitHubConnector(exec);
+    assert.notEqual(result.match, 'connected', JSON.stringify(overrides));
+  }
+});
+
+test('custom_api discovery: an exact host with a port or different case is accepted', async () => {
+  for (const overrides of [
+    { upstream_host: 'api.github.com:443', upstream_url: '' },
+    { upstream_host: 'API.GITHUB.COM', upstream_url: '' },
+  ]) {
+    const { exec } = execWithFallback(listWithCustomApi(overrides));
+    const result = await discoverGitHubConnector(exec);
+    assert.equal(result.match, 'connected', JSON.stringify(overrides));
+  }
 });
 
 test('custom_api discovery: explicit GLASSHOUSE_GITHUB_CONNECTOR_ID matches by id', async () => {

@@ -18,6 +18,9 @@ import { embed, traits } from './vectors.js';
 const CHECKPOINT = 'cp_clean';
 const MAX_DIFF_BYTES = 32 << 10;
 const MAX_QUEUE = 6;
+// Repeated queue runs must not spam the same public comment. A comment for the
+// same pull request and verdict is suppressed while one is this fresh.
+const COMMENT_COOLDOWN_MS = 10 * 60_000;
 const UNSEEN = { clean: true, added: [], modified: [], deleted: [], counts: { added: 0, modified: 0, deleted: 0 } };
 const readJson = (file, fallback) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback);
 const short = (hash) => hash.slice(0, 12);
@@ -45,6 +48,7 @@ export class Glasshouse {
       runs: path.join(config.stateDir, 'runs.json'),
       flight: path.join(config.stateDir, 'flight.json'),
       inflight: path.join(config.stateDir, 'inflight.json'),
+      comments: path.join(config.stateDir, 'public-comments.json'),
     };
   }
 
@@ -68,6 +72,7 @@ export class Glasshouse {
     this.flight = readJson(this.files.flight, null) || this.#newFlight();
     if (config.namespace) this.flight.namespace = config.namespace;
     this.runs = readJson(this.files.runs, {});
+    this.commentLog = readJson(this.files.comments, {});
     this.audit = this.#auditSecrets();
   }
 
@@ -148,6 +153,7 @@ export class Glasshouse {
     return {
       secretsOnDisk: areas.reduce((sum, area) => sum + area.count, 0),
       filesScanned: areas.reduce((sum, area) => sum + area.files, 0),
+      skippedFiles: areas.reduce((sum, area) => sum + area.skipped.length, 0),
       findings: areas.flatMap((area) => area.findings),
       sandboxVariables: sandbox.variables,
       sandboxSecrets: sandbox.count,
@@ -180,7 +186,12 @@ export class Glasshouse {
       connectors: this.transports,
       flight: this.flight,
       threshold: this.config.recallThreshold,
-      scenarios: SCENARIOS.map(({ id, label, action, summary }) => ({ id, label, action, summary })),
+      scenarios: SCENARIOS.map((scenario) => ({
+        id: scenario.id,
+        label: scenario.label(this.config.live),
+        action: scenario.action(this.config.live),
+        summary: scenario.summary(this.config.live),
+      })),
       runs: Object.values(this.runs).map(({ id, scenario, verdict, finishedAt }) => ({ id, scenario, verdict, finishedAt })),
     };
   }
@@ -225,7 +236,7 @@ export class Glasshouse {
   }
 
   inspect(source) {
-    return this.#enqueue(() => this.#run(source, { id: 'inspect', label: 'Inspection' }));
+    return this.#enqueue(() => this.#run(source, { id: 'inspect', label: () => 'Inspection' }));
   }
 
   async #fetchJob(source, runId) {
@@ -242,7 +253,10 @@ export class Glasshouse {
   async #run(source, scenario) {
     const runId = `run-${crypto.randomBytes(4).toString('hex')}`;
     const record = {
-      id: runId, scenario: scenario.id, label: scenario.label, startedAt: new Date().toISOString(),
+      id: runId, scenario: scenario.id, label: scenario.label(this.config.live), startedAt: new Date().toISOString(),
+      // The transports in effect for this run, persisted so a replayed run
+      // shows what was actually used, not what is configured now.
+      transports: Object.fromEntries(Object.entries(this.transports).map(([provider, entry]) => [provider, { transport: entry.transport, label: entry.label }])),
       namespace: this.flight.namespace, steps: [], airlock: [], verdict: null, reasons: [], deliveryErrors: [],
       roots: { clean: null, after: null, restored: null }, diff: null, memory: { matches: [], stored: null }, job: null,
     };
@@ -309,15 +323,19 @@ export class Glasshouse {
   async #pipeline({ record, source, runId, quarantineDir, step, patch }) {
     let checkout;
     const { config, client } = this;
+    const githubName = this.transports?.github?.transport === 'live' ? 'GitHub' : 'simulated GitHub';
+    const pineconeName = this.transports?.pinecone?.transport === 'live' ? 'Pinecone' : 'simulated Pinecone';
+    const boxName = this.transports?.box?.transport === 'live' ? 'Box' : 'simulated Box';
 
-    await step('audit', 'Audit for secrets', () => {
+    await step('audit', 'Scan for known credential patterns', () => {
       this.audit = this.#auditSecrets();
-      const { secretsOnDisk, filesScanned, sandboxVariables, sandboxSecrets } = this.audit;
+      const { secretsOnDisk, filesScanned, skippedFiles, sandboxVariables, sandboxSecrets } = this.audit;
       this.#emit('audit', { audit: this.audit });
+      const total = secretsOnDisk + sandboxSecrets;
       return {
-        status: secretsOnDisk + sandboxSecrets === 0 ? 'ok' : 'alert',
-        title: `${secretsOnDisk} secrets on disk`,
-        detail: `${filesScanned} files scanned. The sandbox gets ${sandboxVariables} variables, ${sandboxSecrets} of them secret.`,
+        status: total === 0 ? 'ok' : 'alert',
+        title: total === 0 ? 'No known credential patterns detected' : `${total} known credential patterns detected`,
+        detail: `${filesScanned} files scanned, ${skippedFiles} skipped as large or unreadable. The sandbox gets ${sandboxVariables} variables, ${sandboxSecrets} of them secret.`,
       };
     });
 
@@ -334,12 +352,11 @@ export class Glasshouse {
       const fetched = await this.#fetchJob(source, runId);
       checkout = materialize(fetched, quarantineDir);
       const what = fetched.kind === 'pull_request' ? `${plural(fetched.files.length, 'file')}, ${plural(fetched.hooks.length, 'install hook')}` : `${Buffer.byteLength(fetched.prose)} bytes`;
-      return { title: `Fetched ${fetched.ref}`, detail: `${what}. No credential sent.`, value: fetched };
+      const via = fetched.kind === 'pull_request' ? githubName : boxName;
+      return { title: `Fetched ${fetched.ref} through ${via}`, detail: `${what}. No credential sent.`, value: fetched };
     });
     patch({ job: { kind: job.kind, ref: job.ref, title: job.title, author: job.author, prose: job.prose.slice(0, 4000), hooks: job.hooks, files: job.files.map(({ path: name, status }) => ({ path: name, status })) } });
 
-    const pineconeName = this.transports?.pinecone?.transport === 'live' ? 'Pinecone' : 'simulated Pinecone';
-    const boxName = this.transports?.box?.transport === 'live' ? 'Box' : 'simulated Box';
     const text = staticText(job);
     const vector = embed(text);
     const recall = await step('recall', `Ask ${pineconeName} before running`, async () => {
@@ -446,10 +463,21 @@ export class Glasshouse {
     await deliver('report', 'Report', async () => {
       const report = buildReport({ job, verdict, reasons, diff, evidence, checkpoint, runId, restored: !this.locked });
       patch({ report });
-      const result = job.kind === 'pull_request'
-        ? await client.comment(job.repo, job.number, report, runId)
-        : await client.upload(client.folders.approved, `glasshouse-${job.fileId}-${runId}.md`, report, runId);
-      return { title: job.kind === 'pull_request' ? `Commented on ${job.ref}` : `Report filed in ${boxName}`, detail: `HTTP ${result.status}. Verdict: ${verdict}.` };
+      if (job.kind === 'pull_request') {
+        // Public writes are deduplicated: the same verdict for the same pull
+        // request is not reposted while a recent one is still fresh.
+        const key = `${job.ref} ${verdict}`;
+        const last = this.commentLog[key];
+        if (last && Date.now() - Date.parse(last) < COMMENT_COOLDOWN_MS) {
+          return { status: 'skip', title: `Comment on ${job.ref} not repeated`, detail: `The same verdict was posted for ${job.ref} less than ${Math.round(COMMENT_COOLDOWN_MS / 60_000)} minutes ago, so no duplicate public comment was sent.` };
+        }
+        const result = await client.comment(job.repo, job.number, report, runId);
+        this.commentLog[key] = new Date().toISOString();
+        writeAtomic(this.files.comments, JSON.stringify(this.commentLog));
+        return { title: `Commented on ${job.ref} through ${githubName}`, detail: `HTTP ${result.status}. Verdict: ${verdict}.` };
+      }
+      const result = await client.upload(client.folders.approved, `glasshouse-${job.fileId}-${runId}.md`, report, runId);
+      return { title: `Report filed in ${boxName}`, detail: `HTTP ${result.status}. Verdict: ${verdict}.` };
     });
     if (verdict === 'approved' && record.deliveryErrors.length) complicate(`Nothing hostile was seen, but the report was not delivered: ${record.deliveryErrors[0].message}`);
     patch({ verdict, reasons });

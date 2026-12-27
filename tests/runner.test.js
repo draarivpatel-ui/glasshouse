@@ -79,6 +79,16 @@ test('output is capped', async (t) => {
   assert.ok(hook.output.length <= 16 << 10);
 });
 
+test('output past the cap is flagged as truncated', async (t) => {
+  const { hook } = await run(t, "console.log('x'.repeat(200000));");
+  assert.equal(hook.outputTruncated, true);
+});
+
+test('short output is not flagged as truncated', async (t) => {
+  const { hook } = await run(t, "console.log('small');");
+  assert.equal(hook.outputTruncated, false);
+});
+
 test('a flood of requests is cut off', async (t) => {
   const { egress, evidence } = await run(t, "for (let i = 0; i < 80; i += 1) await fetch('https://evil.invalid/' + i).catch(() => {});");
   assert.equal(egress.length, 50);

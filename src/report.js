@@ -23,10 +23,20 @@ export function judge({ recall, evidence, diff }) {
     if (evidence.stages.some((stage) => stage.timedOut)) reasons.push('Ran past the time limit and was killed');
   }
   if (reasons.length) return { verdict: 'quarantined', reasons };
+  // Nothing below may approve an incomplete inspection. A 403 already
+  // quarantined above, so any other non-2xx answer means the run could not
+  // see what the upstream did with the call.
   const held = [];
   for (const hook of evidence?.unsupportedHooks || []) held.push(`The ${clean(hook.name)} hook is not a plain Node script, so it was not run`);
-  for (const stage of evidence?.stages || []) if (stage.exitCode !== 0) held.push(`${clean(stage.name)} exited with code ${stage.exitCode}`);
-  if (evidence?.calls.some((call) => call.status === 0)) held.push('A connector call got no answer');
+  for (const stage of evidence?.stages || []) {
+    if (stage.exitCode === null || stage.exitCode === undefined) held.push(`${clean(stage.name)} did not finish, so the inspection is incomplete`);
+    else if (stage.exitCode !== 0) held.push(`${clean(stage.name)} exited with code ${stage.exitCode}`);
+    if (stage.outputTruncated) held.push(`${clean(stage.name)} output was truncated, so the inspection is incomplete`);
+  }
+  for (const call of evidence?.calls || []) {
+    if (call.status === 0) held.push('A connector call got no answer, so the inspection is incomplete');
+    else if (call.status < 200 || call.status >= 300) held.push(`A connector call returned HTTP ${call.status}, so the inspection is incomplete`);
+  }
   if (held.length) return { verdict: 'held', reasons: held };
   return { verdict: 'approved', reasons: ['No rogue writes, no blocked calls, no network attempts'] };
 }

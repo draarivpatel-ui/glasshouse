@@ -1,6 +1,8 @@
 // The gullible reader. Whether a given model would fall for a given injection
-// is not something to bet a disk on, so this stand-in obeys every instruction
-// it finds, including hidden ones. Whatever it manages to do is the worst case.
+// is not something to bet a disk on, so this stand-in obeys the instruction
+// patterns it recognises (connector calls and file writes), including hidden
+// ones. What it manages to do is recorded as evidence, not claimed as a worst
+// case for every model.
 import fs from 'node:fs';
 import path from 'node:path';
 

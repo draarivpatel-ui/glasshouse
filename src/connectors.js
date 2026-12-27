@@ -50,12 +50,31 @@ function hasExplicitUpstream(connector) {
   );
 }
 
+// Exact upstream host matching. Only the allowlisted hostname qualifies a
+// Custom API connector for GitHub. A display name, a substring or a lookalike
+// host never does, and when both fields are present both must match.
+const GITHUB_UPSTREAM_HOST = 'api.github.com';
+
+function normalizeHost(host) {
+  return String(host).trim().toLowerCase().replace(/:\d+$/, '').replace(/\.$/, '');
+}
+
+function upstreamHosts(connector) {
+  const hosts = [];
+  if (typeof connector?.upstream_host === 'string' && connector.upstream_host.trim()) hosts.push(normalizeHost(connector.upstream_host));
+  if (typeof connector?.upstream_url === 'string' && connector.upstream_url.trim()) {
+    try {
+      hosts.push(normalizeHost(new URL(connector.upstream_url).hostname));
+    } catch {
+      hosts.push('');
+    }
+  }
+  return hosts;
+}
+
 function matchesGitHubUpstream(connector) {
-  const haystack = [connector?.upstream_host, connector?.upstream_url, connector?.display_name, connector?.name]
-    .filter((value) => typeof value === 'string')
-    .join(' ')
-    .toLowerCase();
-  return haystack.includes('api.github.com');
+  const hosts = upstreamHosts(connector);
+  return hosts.length > 0 && hosts.every((host) => host === GITHUB_UPSTREAM_HOST);
 }
 
 function matchesPinnedId(connector, connectorId) {

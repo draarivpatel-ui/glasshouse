@@ -21,7 +21,11 @@ let source = null;
 function renderTelemetry(state) {
   threshold = state.threshold;
   renderAudit(state.audit);
-  $('checkpoint').textContent = state.checkpoint.disk ? `${state.checkpoint.id} (${state.checkpoint.disk})` : state.checkpoint.id;
+  // A Sprite disk checkpoint id can be very long. Show a shortened form and
+  // keep the full text on hover; the stylesheet wraps whatever is displayed.
+  const checkpointText = state.checkpoint.disk ? `${state.checkpoint.id} (${state.checkpoint.disk})` : state.checkpoint.id;
+  $('checkpoint').textContent = checkpointText.length > 40 ? `${checkpointText.slice(0, 37)}...` : checkpointText;
+  $('checkpoint').title = checkpointText;
   $('root').textContent = state.checkpoint.root.slice(0, 12);
   const connectors = Object.values(state.connectors);
   const live = connectors.filter((connector) => connector.transport === 'live');
@@ -39,8 +43,19 @@ function renderTelemetry(state) {
 
 function renderAudit(audit) {
   const total = audit.secretsOnDisk + audit.sandboxSecrets;
-  $('secrets').textContent = String(total);
+  $('secrets').textContent = total === 0 ? 'none detected' : String(total);
   $('secrets').dataset.alert = String(total > 0);
+}
+
+// The buttons are static HTML for the no-JS case; once state arrives their
+// labels are rewritten with the configured pull request numbers.
+function renderJobs(state) {
+  for (const scenario of state.scenarios) {
+    const button = document.querySelector(`[data-scenario="${scenario.id}"]`);
+    if (!button) continue;
+    button.querySelector('span').textContent = scenario.action;
+    button.querySelector('small').textContent = scenario.summary;
+  }
 }
 
 function renderVerdict() {
@@ -63,7 +78,7 @@ function renderAirlock() {
   $('airlock').replaceChildren(...run.airlock.map((call) => el('li', { class: 'call', data: { verdict: call.verdict } },
     el('strong', {}, call.status ? String(call.status) : 'DROP'),
     el('span', { class: 'path', title: `${call.method} ${call.path}` }, `${call.method} ${call.path}`),
-    el('span', { class: 'rule' }, `${call.provider}, ${call.actor === 'payload' ? 'untrusted code' : 'agent'}. ${call.verdict === 'block' ? 'Blocked by' : 'Allowed by'} ${call.rule}`))));
+    el('span', { class: 'rule' }, `${call.provider}${call.transport ? ` (${call.transport})` : ''}, ${call.actor === 'payload' ? 'untrusted code' : 'agent'}. ${call.verdict === 'block' ? 'Blocked by' : 'Allowed by'} ${call.rule}`))));
   const blocked = run.airlock.filter((call) => call.verdict === 'block').length;
   $('airlock-count').textContent = run.airlock.length ? `${run.airlock.length - blocked} allowed, ${blocked} blocked` : '';
 }
@@ -120,11 +135,17 @@ function renderDiff() {
 }
 
 function renderMemory() {
+  // The heading names the transport this run actually used.
+  const pinecone = run.transports?.pinecone?.transport;
+  $('memory-title').textContent = pinecone === 'live' ? 'Pinecone memory' : pinecone === 'simulated' ? 'Simulated Pinecone memory' : 'Pinecone memory';
   $('namespace').textContent = run.namespace || '';
   const { matches = [], stored } = run.memory || {};
   const nodes = [];
   const asked = run.steps.some((step) => step.key === 'recall' && step.status !== 'running');
-  if (!matches.length) nodes.push(el('p', {}, asked ? 'Asked before running. No scars yet.' : 'Not asked yet.'));
+  if (!matches.length) {
+    if (stored) nodes.push(el('p', {}, 'No prior match in this flight. The scar below was kept from this run.'));
+    else nodes.push(el('p', {}, asked ? 'Asked before running. No scars yet.' : 'Not asked yet.'));
+  }
   for (const match of matches.slice(0, 2)) {
     const hit = match.score >= threshold;
     const fill = el('b');
@@ -280,6 +301,7 @@ async function begin() {
   try {
     const state = await (await fetch('/api/state')).json();
     renderTelemetry(state);
+    renderJobs(state);
     if (state.busy) return follow();
     if (state.locked) return fail(state.locked, 'Locked');
     if (!state.runs.some((entry) => entry.scenario === 'poisoned-pr')) return launch('poisoned-pr');

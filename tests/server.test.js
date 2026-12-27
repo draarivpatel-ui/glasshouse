@@ -141,6 +141,15 @@ test('narrow screens wrap verdict reasons and airlock rules instead of hiding th
   assert.match(mobile, /\.verdict-why \{[^}]*max-height: none/);
 });
 
+test('the header wraps long telemetry instead of overflowing or covering the title', () => {
+  const header = css.slice(css.indexOf('/* Header */'), css.indexOf('/* Deck */'));
+  assert.doesNotMatch(header, /white-space: nowrap/);
+  assert.match(header, /\.telemetry \{[^}]*flex-wrap: wrap/);
+  assert.match(header, /overflow-wrap: anywhere/);
+  const mobile = css.slice(css.indexOf('@media (max-width: 640px)'), css.indexOf('@media (prefers-reduced-motion'));
+  assert.doesNotMatch(mobile, /position: absolute/);
+});
+
 test('the page has one job button for each scenario', () => {
   assert.deepEqual([...html.matchAll(/data-scenario="([^"]+)"/g)].map((m) => m[1]).sort(), SCENARIOS.map((s) => s.id).sort());
 });

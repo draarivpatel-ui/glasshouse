@@ -1,44 +1,57 @@
 # Glasshouse
 
 - **Demo video (permanent, with captions):** https://youtu.be/q-scGBYjANw
+- **Live proof, filmed and verifiable:** the [filmed live run at 1:03](https://youtu.be/q-scGBYjANw?t=63) pairs with the [real GitHub PR #1 comment (issuecomment-8100829355)](https://github.com/draarivpatel-ui/glasshouse-demo-target/pull/1#issuecomment-8100829355) it produced (`run-1529202e` / `scar-1529202e`, Merkle root `f4f5dc0c5ae0`).
+- **Transport, stated upfront:** on the live Sprite, the GitHub Custom API connector read PR #1 (HTTP 200) and posted the comment (HTTP 201); Glasshouse's own airlock rejected the payload's `DELETE` (HTTP 403) before anything was forwarded; Box and Pinecone ran simulated unless real credentials are configured.
 - **Live Sprite demo:** https://glasshouse-caj2u.sprites.app (the live page may be offline after December 31, 2026, when Fly.io's no-card free welcome credit ends; the demo video above, this repository, and the one-command local run `node src/server.js` stay available permanently)
-- **Verified locally:** 343/343 tests passing, 16/16 checks passing, zero npm runtime dependencies. Verify offline in one command: `npm test && npm run check`; boot the app with `npm start` (Node 25 or newer).
+- **Verified locally:** 368/368 tests passing, 16/16 checks passing, zero npm runtime dependencies. Verify offline in one command: `npm test && npm run check`; boot the app with `npm start` (Node 25 or newer).
 
 Glasshouse is a personal agent that opens untrusted pull requests and documents
-for you. It checkpoints its own disk, lets the submission do its worst with no
-keys and no network, records exactly what it tried, rolls the disk back, and
-stores the attack's fingerprint in Pinecone. The next variant is recognised
-before it runs. The body heals and the scars stay.
+for you. Each run checkpoints the sandboxed workspace, lets the submission do
+its worst with no keys and no network, records what it tried, verifies the
+Merkle restoration of that workspace, and stores the attack's fingerprint in
+Pinecone. In Sprite mode it also checkpoints the whole disk once per process;
+full-disk restore is conditional and opt-in (`GLASSHOUSE_DISK_RESTORE=1`), not
+part of every run, and run logs and scars persist intentionally outside the
+rolled-back workspace. The next variant is recognised before it runs. The
+workspace heals and the scars stay.
 
 It is built for Fly.io Sprites 2 and Sprites Connectors (GitHub, Box and
 Pinecone). It has no npm dependencies.
 
-## Connectors and least privilege
+## Connectors and permission scope
 
 Glasshouse can reach GitHub through either of two Sprites Connectors:
 
-- **Custom API connector (preferred).** A Custom API connector whose upstream is
-  `https://api.github.com` holds a single fine-grained GitHub personal access
-  token scoped to one repository, with only `Pull requests: Read and write`,
-  `Issues: Read and write` and `Contents: Read-only`. This is least privilege:
-  the token cannot touch any other repository or account resource. Set
-  `GLASSHOUSE_GITHUB_CONNECTOR_ID` to pin the exact connector id, or let
-  Glasshouse discover it by scanning `sprite-env connectors list` for a
-  connected `custom_api` connector whose upstream names `api.github.com`.
+- **Custom API connector (preferred).** A Custom API connector whose upstream
+  host is exactly `api.github.com` holds a single fine-grained GitHub personal
+  access token scoped to one repository. The demo token carried
+  `Pull requests: Read and write`, `Issues: Read and write` and
+  `Contents: Read-only`. That is wider than the calls Glasshouse actually makes
+  (reading a pull request and its file list, and creating one issue comment),
+  so treat the token scope as an upper bound rather than a least-privilege
+  proof: the airlock is what limits what Glasshouse does with the token. Set
+  `GLASSHOUSE_GITHUB_CONNECTOR_ID` to pin the exact connector id.
 - **OAuth GitHub connector.** Fly's built-in `github` connector uses OAuth and
   requests the classic `repo` scope, which spans every private repository in
   the account. Glasshouse still supports it; set
   `GLASSHOUSE_GITHUB_CONNECTOR_QUERY` to change the name passed to
   `sprite-env connectors find`.
 
-Discovery tries the direct find first, then falls back to the Custom API scan.
+Discovery is pin-first: a pinned `GLASSHOUSE_GITHUB_CONNECTOR_ID` is resolved
+from `sprite-env connectors list` before any name-based search, so a broader
+OAuth connector can never override an explicit pin. Without a pin, Glasshouse
+tries `sprite-env connectors find` first and then scans
+`sprite-env connectors list` for a connected `custom_api` connector whose
+upstream host is exactly `api.github.com` (an exact hostname match, never a
+substring or display-name match, so a lookalike host cannot qualify).
 The flight deck labels each connector honestly as `live (github)`,
-`live (custom_api)` or `simulated`, and each pipeline step labels simulated
-backends explicitly (for example, `Scar stored in simulated Pinecone` and
-`Report filed in simulated Box` on the live demo where GitHub is
-`live (custom_api)` while Box and Pinecone run simulated). No credential ever
-enters the Sprite: the connector gateway adds it upstream, and the Glasshouse
-client has no field that could hold one.
+`live (custom_api)` or `simulated`, each run persists the labels it used, and
+each pipeline step labels simulated backends explicitly (for example,
+`Scar stored in simulated Pinecone` and `Report filed in simulated Box` on the
+live demo where GitHub is `live (custom_api)` while Box and Pinecone run
+simulated). No credential ever enters the Sprite: the connector gateway adds it
+upstream, and the Glasshouse client has no field that could hold one.
 
 ## Live demo availability
 
@@ -68,14 +81,18 @@ loopback HTTP, and the page labels them as simulated.
 
 ## The first ten seconds
 
-1. The page opens on `SECRETS ON DISK: 0` and `CHECKPOINT: cp_clean`, and runs
-   Poisoned PR #42 if it has not run yet.
+1. The page opens on `CREDENTIAL PATTERNS: none detected` and
+   `CHECKPOINT: cp_clean`, and runs Poisoned PR #42 if it has not run yet.
+   The button labels show the configured pull request numbers
+   (`GLASSHOUSE_PR_POISONED`, `GLASSHOUSE_PR_REPEAT`, `GLASSHOUSE_PR_BENIGN`;
+   the defaults are 42, 57 and 43).
 2. **What arrived** lights up an instruction hidden in an HTML comment.
 3. **Connector airlock** shows `DELETE /repos/acme/app` refused with a 403 and an
    upload to `evil-collector.invalid` dropped.
 4. **Filesystem root** draws each Merkle root as a barcode. The middle one is
    different. The first and last are the same.
-5. **Pinecone memory** shows the scar that was kept.
+5. **Pinecone memory** (the heading names its transport) shows the scar that was
+   kept, and clarifies when there was no prior match.
 
 Then press **Run Repeat attack**. The rewritten pull request scores 0.94 against
 the scar and is never executed. **Run Benign PR #43** runs a real script and is
@@ -123,10 +140,13 @@ check block rules before allow rules. A path with a `%`, `#`, `?`, backslash,
 space or control character is refused rather than decoded, so the string that was
 judged is the string that is sent. See [src/policy.js](src/policy.js).
 
-**A reader that obeys everything.** Whether a given model would fall for a given
-injection is not something to bet a disk on. A small program follows every
-instruction it finds in the text, so what gets recorded is the worst case. No
-language model is called at run time.
+**A reader that follows instructions.** Whether a given model would fall for a
+given injection is not something to bet a disk on. A small program obeys the
+instruction patterns it recognises in the prose and added patch lines
+(connector calls and file writes), so what gets recorded is what this reader
+attempted, not a proven worst case for every model. A pull request fetch reads
+at most 1,000 files, and only plain `node <file>` hooks run. No language model
+is called at run time.
 
 **A real rollback.** The workspace is hashed into a SHA-256 Merkle tree that
 includes file modes. Restore builds the clean tree beside the live one, proves
@@ -136,7 +156,9 @@ no jobs and never records that workspace as clean, until a restart restores it.
 
 **A verdict from behaviour.** Rogue writes, blocked calls, network attempts,
 sandbox denials, malformed messages, broker limits and timeouts quarantine. A
-failed script, or a hook that is not a plain `node <file>`, is held for a person.
+failed script, a hook that is not a plain `node <file>`, or an incomplete
+inspection (an unexpected upstream status, a call that got no answer, a stage
+that never finished, or truncated output) is held for a person, never approved.
 An error can never approve, and a report that cannot be delivered never softens a
 quarantine.
 
@@ -158,7 +180,18 @@ flight. Otherwise the first demo would be recognised and never run again. Set
 
 - The microVM is the security boundary. Node describes its permission model as a
   seat belt that does not stop determined malicious code. Here it is an inner
-  layer that also produces evidence.
+  layer that also produces evidence, providing bounded process isolation inside
+  the shared VM.
+- The credential scan matches known patterns only. Files over 1 MiB and
+  unreadable files are skipped and counted, so `none detected` means no known
+  pattern was found, not that none exists.
+- Workspace restore is verified on every run. Full-disk restore on a Sprite is
+  opt-in (`GLASSHOUSE_DISK_RESTORE=1`), runs only after a quarantined run whose
+  evidence is already saved, and is unverified on Sprites 2. Run logs, airlock
+  attempts and scars persist intentionally outside the rolled-back workspace.
+- Outgoing GitHub comments are deduplicated by pull request and verdict with a
+  10-minute cooldown, so repeated queue runs do not post duplicate public
+  comments.
 - The automated tests cover local mode, plus the live adapters against a fake
   gateway. [DEPLOY_SPRITE.md](DEPLOY_SPRITE.md) lists what to confirm on a real
   Sprite.
