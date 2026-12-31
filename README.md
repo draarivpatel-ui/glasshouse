@@ -3,7 +3,7 @@
 - **Demo video (permanent, with captions):** https://youtu.be/q-scGBYjANw
 - **Live proof, filmed and verifiable:** the [filmed live run at 1:03](https://youtu.be/q-scGBYjANw?t=63) pairs with the [real GitHub PR #1 comment (issuecomment-8100829355)](https://github.com/draarivpatel-ui/glasshouse-demo-target/pull/1#issuecomment-8100829355) it produced (`run-1529202e` / `scar-1529202e`, Merkle root `f4f5dc0c5ae0`).
 - **Transport, stated upfront:** on the live Sprite, the GitHub Custom API connector read PR #1 (HTTP 200) and posted the comment (HTTP 201); Glasshouse's own airlock rejected the payload's `DELETE` (HTTP 403) before anything was forwarded; Box and Pinecone ran simulated unless real credentials are configured.
-- **Live Sprite demo:** https://glasshouse-caj2u.sprites.app (the live page may be offline after December 31, 2026, when Fly.io's no-card free welcome credit ends; the demo video above, this repository, and the one-command local run `node src/server.js` stay available permanently)
+- **Demo and live history:** the [demo film](https://youtu.be/q-scGBYjANw) shows the app running live, the [real GitHub PR #1 comment](https://github.com/draarivpatel-ui/glasshouse-demo-target/pull/1#issuecomment-8100829355) is still there, and `npm start` runs it on your own computer; the live demo ran on Fly Sprites from 26 to 31 December 2026 and stopped when the free credit ended (former URL: https://glasshouse-caj2u.sprites.app).
 - **Verified locally:** 368/368 tests passing, 16/16 checks passing, zero npm runtime dependencies. Verify offline in one command: `npm test && npm run check`; boot the app with `npm start` (Node 25 or newer).
 
 Glasshouse is a personal agent that opens untrusted pull requests and documents
@@ -55,11 +55,7 @@ upstream, and the Glasshouse client has no field that could hold one.
 
 ## Live demo availability
 
-The public live Sprite at `https://glasshouse-caj2u.sprites.app` runs on Fly's
-`$1.00` no-card free welcome credit and is available through December 31, 2026.
-No credit card is attached. After that date the demo video, this public
-repository, and the one-command local run (`node src/server.js`) remain
-available permanently.
+The [demo video](https://youtu.be/q-scGBYjANw) shows Glasshouse running live, the [real GitHub PR #1 comment](https://github.com/draarivpatel-ui/glasshouse-demo-target/pull/1#issuecomment-8100829355) is still there, and `npm start` runs it on your own computer. The live demo ran on Fly Sprites from 26 to 31 December 2026 on Fly's `$1.00` no-card free welcome credit and stopped when the free credit ended (no credit card is attached; former URL: `https://glasshouse-caj2u.sprites.app`).
 
 ![The flight deck after a poisoned pull request](docs/flight-deck.png)
 
